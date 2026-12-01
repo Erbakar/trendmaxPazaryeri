@@ -155,6 +155,14 @@ $periodLabel = static function (int $h): string {
                         <input type="hidden" name="_csrf_token" value="<?= htmlspecialchars($csrf) ?>">
                         <button type="submit" class="xp-act xp-run" title="<?= $isImport ? 'Şimdi senkronize et' : 'XML çıktısını yeniden üret' ?>"><i data-lucide="refresh-cw"></i> Çalıştır</button>
                     </form>
+                    <?php if ($isImport && (int) ($_GET['kod_degisikligi'] ?? 0) === $pid): ?>
+                    <form method="POST" action="/xml-profilleri/<?= $pid ?>/calistir" style="display:inline" class="xp-run-form" data-import="1"
+                          onsubmit="return confirm('Tedarikçi stok kodları değişmiş görünüyor. Devam edilirse XML\'deki yeni kodlar YENİ ÜRÜN olarak açılır ve eski (ilanlı) ürünlerin stoğu sıfırlanır. Emin misiniz?')">
+                        <input type="hidden" name="_csrf_token" value="<?= htmlspecialchars($csrf) ?>">
+                        <input type="hidden" name="toplu_kod_onay" value="1">
+                        <button type="submit" class="xp-act xp-urun"><i data-lucide="alert-triangle"></i> Yine de yeni ürün olarak al</button>
+                    </form>
+                    <?php endif; ?>
                     <a href="/xml-profilleri/<?= $pid ?>/duzenle" class="xp-act xp-edit" title="Düzenle" aria-label="Düzenle"><i data-lucide="pencil"></i></a>
                     <?php endif; ?>
                 </div>

@@ -182,7 +182,9 @@ final class CatalogAuditService
         $products=$db->fetchAll('SELECT id,sku,barcode,xml_profile_id FROM products WHERE store_id=? ORDER BY id',[$sid]);
         $byId=array_column($products,null,'id');$barcodes=[];$skus=[];$profileSku=[];
         foreach($products as$p){if($p['barcode']!=='')$barcodes[(string)$p['barcode']][]=(int)$p['id'];$skus[(string)$p['sku']][]=(int)$p['id'];if($p['xml_profile_id'])$profileSku[$p['xml_profile_id']][(string)$p['sku']][]=(int)$p['id'];}
-        foreach($db->fetchAll('SELECT product_id,marketplace_barcode FROM marketplace_products WHERE store_id=? AND marketplace_id=?',[$sid,$mid])as$l){if($l['marketplace_barcode']!=='')$barcodes[(string)$l['marketplace_barcode']][]=(int)$l['product_id'];}
+        // İlanın Trendyol'daki stok kodu: tedarikçi kodu değiştirince ürünün kodu yenilenir, ilanınki eski kalır.
+        $listingSku=[];
+        foreach($db->fetchAll('SELECT product_id,marketplace_barcode,marketplace_sku FROM marketplace_products WHERE store_id=? AND marketplace_id=?',[$sid,$mid])as$l){if((string)$l['marketplace_barcode']!=='')$barcodes[(string)$l['marketplace_barcode']][]=(int)$l['product_id'];$listingSku[(int)$l['product_id']]=(string)$l['marketplace_sku'];}
         $links=array_column($this->get(XmlStockLinks::class)->rows($mid),null,'barcode');$entities=[];$used=[];$seen=[];$barcodeCounts=array_count_values(array_column($remote,'barcode'));
         foreach($remote as$r){
             $barcode=$r['barcode'];$link=$links[$barcode]??null;$ids=array_values(array_unique($barcodes[$barcode]??[]));
@@ -192,7 +194,7 @@ final class CatalogAuditService
             $error=($barcodeCounts[$barcode]??0)>1?'Aynı barkod birden çok Trendyol durumunda; kimlik yeniden kontrol edilmeli.':null;
             $seen[$barcode]=true;
             if(!$pid&&!$link)$error='Trendyol ilanının panel bağlantısı eksik veya belirsiz.';
-            elseif(!$link&&$r['sku']!==($byId[$pid]['sku']??''))$error='Barkod eşleşiyor ancak stok kodu farklı; kimlik onayı gerekli.';
+            elseif(!$link&&!self::sameListing((string)$r['sku'],(string)($byId[$pid]['sku']??''),$listingSku[$pid]??''))$error='Barkod eşleşiyor ancak stok kodu farklı; kimlik onayı gerekli.';
             $entities[]=['key'=>'barcode:'.hash('sha256',$barcode).($error&&isset($used['remote:'.$barcode])?':duplicate':''),'product_id'=>$pid,'source_product_id'=>$source,
                 'profile_id'=>$link['xml_profile_id']??($p['xml_profile_id']??null),'sku'=>$link['source_sku']??($p['sku']??$r['sku']),
                 'remote'=>$r,'identity_error'=>$error,'linked'=>(bool)$link];
@@ -203,6 +205,14 @@ final class CatalogAuditService
         foreach($sources as$profile=>$s)foreach($s['rows']??[]as$sku=>$row)if(empty($profileSku[$profile][(string)$sku]))$entities[]=['key'=>'xml:'.$profile.':'.hash('sha256',(string)$sku),
             'product_id'=>null,'source_product_id'=>null,'profile_id'=>$profile,'sku'=>(string)$sku,'remote'=>null,'identity_error'=>'XML ürünü henüz panele alınmamış.','linked'=>false];
         return ['source_at'=>time(),'remote_at'=>date(DATE_ATOM),'sources'=>$sources,'entities'=>$entities];
+    }
+    /**
+     * Pure (unit tested): barkodu eşleşen Trendyol ilanı bu ürünün ilanı mı? Stok kodu ürününkiyle ya da
+     * panelin o ilan için kaydettiği Trendyol stok koduyla aynıysa evet.
+     */
+    public static function sameListing(string $remoteSku,string $productSku,string $listingSku): bool
+    {
+        return $remoteSku===$productSku||($listingSku!==''&&$remoteSku===$listingSku);
     }
     private function linkedPricesEnabled(int $mid): bool
     {

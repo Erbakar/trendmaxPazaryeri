@@ -144,11 +144,22 @@ final class CatalogAuditTest extends TestCase
             file_put_contents($file,'<Products><Product><Code>A</Code><Name>A</Name><Stock>0</Stock><Price>20</Price></Product><Product><Code>B</Code><Name>B</Name><Stock>5</Stock><Price>30</Price></Product></Products>');
             $snapshot=$service->snapshotForAudit($profile);self::assertCount(2,$snapshot['rows']);self::assertSame(0,$snapshot['rows']['A']['stock_qty']);
             self::assertSame(9,(int)$c->get(Product::class)->find($pid)['stock_qty']);
-            foreach(['<Products/>','<Products><Product>','<Products><Product><Code>A</Code><Name>A</Name></Product></Products>',
-                '<Products><Product><Code>A</Code><Name>A</Name><Stock>3</Stock></Product><Product><Code>A</Code><Name>A</Name><Stock>4</Stock></Product></Products>']as$bad){
-                file_put_contents($file,$bad);$threw=false;try{$service->snapshotForAudit($profile);}catch(Throwable){$threw=true;}self::assertTrue($threw,'Incomplete, missing stock or duplicate feeds must fail closed');
+            foreach(['<Products/>','<Products><Product>','<Products><Product><Code>A</Code><Name>A</Name></Product></Products>']as$bad){
+                file_put_contents($file,$bad);$threw=false;try{$service->snapshotForAudit($profile);}catch(Throwable){$threw=true;}self::assertTrue($threw,'Incomplete or missing-stock feeds must fail closed');
             }
+            // A repeated stock code no longer stops the whole catalogue: the first row wins, as in the import.
+            file_put_contents($file,'<Products><Product><Code>A</Code><Name>A</Name><Stock>3</Stock><Price>20</Price></Product><Product><Code>a</Code><Name>Other supplier</Name><Stock>4</Stock><Price>30</Price></Product></Products>');
+            $dup=$service->snapshotForAudit($profile);self::assertCount(1,$dup['rows']);self::assertSame(3,$dup['rows']['A']['stock_qty']);self::assertSame(1,$dup['duplicate_skus']);
         }finally{if($file&&is_file($file))unlink($file);$db->rollBack();$tenant->clear();$_ENV=$env;}
+    }
+
+    public function testListingKeepsItsIdentityAfterTheSupplierRenamesTheStockCode(): void
+    {
+        $same=[\App\Services\Catalog\CatalogAuditService::class,'sameListing'];
+        self::assertTrue($same('ARK25958','ARK25958',''));
+        self::assertTrue($same('ARK25958','AZ018683140401108','ARK25958'),'The panel recorded this Trendyol stock code for the listing');
+        self::assertFalse($same('ARK25958','AZ018683140401108',''));
+        self::assertFalse($same('ARK25958','AZ018683140401108','ARK99999'));
     }
 
     public function testBulkApprovalCoversOverridesIntoTheSameTrendyolCategoryOnly(): void

@@ -214,7 +214,12 @@ final class XmlProfileController extends BaseController
                 $this->redirectWithSuccess('/xml-profilleri', "XML çıktısı yeniden üretildi: {$count} ürün");
             }
 
-            $result = $this->importService->run($profileId, 'manual');
+            // Toplu stok kodu değişikliği yalnız kullanıcının açık onayıyla içe aktarılır.
+            $allowSkuChange = (string) $request->post('toplu_kod_onay', '') === '1';
+            $result = $this->importService->run($profileId, 'manual', $allowSkuChange);
+            if (!$result['ok'] && !empty($result['sku_change'])) {
+                $this->redirectWithError('/xml-profilleri?kod_degisikligi=' . $profileId, $result['message']);
+            }
             if ($result['ok']) {
                 $this->redirectWithSuccess('/xml-profilleri', 'Senkron tamamlandı — ' . $result['message']
                     . '. Ürünler panele alındı; pazaryerine gönderim ayrı bir adımdır (aşağıdaki "Sonraki adım" kutusuna bakın).');

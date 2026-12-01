@@ -74,8 +74,8 @@ final class XmlProfileImportService
      */
     private array $profilAyari = [];
 
-    /** SKUs observed in the fully validated supplier snapshot, including variants. */
-    private array $seenSkus = [];
+    /** Bu koşumda görülen stok kodları ve eşleşen ürünler (varyantlar dahil). */
+    private XmlRunLedger $ledger;
 
     private array $existingCategoryPaths = [];
 
@@ -101,7 +101,7 @@ final class XmlProfileImportService
      *
      * @return array{ok: bool, message: string, total: int, created: int, updated: int, skipped: int, failed: int}
      */
-    public function run(int $profileId, string $triggeredBy = 'manual'): array
+    public function run(int $profileId, string $triggeredBy = 'manual', bool $allowSkuChange = false): array
     {
         $profile = $this->profileModel->findOrFail($profileId);
 
@@ -140,7 +140,19 @@ final class XmlProfileImportService
 
             // Reject truncated/malformed downloads before updating any inventory.
             $this->validateSnapshot($localFile);
-            $this->seenSkus = [];
+            $this->ledger = new XmlRunLedger();
+
+            // Toplu stok kodu değişikliği mükerrer ürün açar — onaysız içe aktarma.
+            if (!$allowSkuChange) {
+                $blocked = XmlSkuChangeGuard::assess(
+                    $this->profileSkus($profileId),
+                    $this->feedSkus($localFile, $mapping),
+                    $this->storeSkus()
+                );
+                if ($blocked !== null) {
+                    throw new XmlSkuChangeException($blocked);
+                }
+            }
 
             // 4. Akış halinde işle
             $result = $this->processFile($localFile, $profile, $mapping);
@@ -173,6 +185,10 @@ final class XmlProfileImportService
             if ($result['removed_stock_zeroed'] > 0) {
                 $message .= sprintf('; XML’den kaldırılan %d ürünün stoğu sıfırlandı', $result['removed_stock_zeroed']);
             }
+            if ($this->ledger->duplicates() > 0) {
+                $message .= sprintf('; XML’de %d stok kodu birden fazla kez geçiyor, ilk satır kullanıldı (örn. %s)',
+                    $this->ledger->duplicates(), implode(', ', array_slice($this->ledger->duplicateSamples(), 0, 3)));
+            }
 
             $this->logModel->finish(
                 $logId,
@@ -196,7 +212,8 @@ final class XmlProfileImportService
             $this->profileModel->markRun($profileId, 'failed', 'Hata: ' . $err);
             $this->logger->error("XML profil #{$profileId} senkron hatası: " . $e->getMessage(), 'XmlProfile');
 
-            return ['ok' => false, 'message' => 'Hata: ' . $err, 'total' => 0, 'created' => 0, 'updated' => 0, 'skipped' => 0, 'failed' => 0];
+            return ['ok' => false, 'message' => 'Hata: ' . $err, 'total' => 0, 'created' => 0, 'updated' => 0, 'skipped' => 0, 'failed' => 0,
+                'sku_change' => $e instanceof XmlSkuChangeException];
         } finally {
             if ($isTemp && $localFile !== null) {
                 @unlink($localFile);
@@ -218,9 +235,13 @@ final class XmlProfileImportService
                 if(!isset($rates[$code]))$rates[$code]=$this->exchangeRates->getRate($code);
                 return $rates[$code]>0?$rates[$code]:$feed;
             };
-            $append=static function(array $row)use(&$rows):void{
+            // Tekrar eden stok kodunda içe aktarımla aynı kural: ilk satır geçerlidir. (Eskiden tek bir
+            // mükerrer kod bütün kataloğun kontrolünü durduruyordu: 30.11.2026'da 975 kod, 78 bin kayıt.)
+            $ledger=new XmlRunLedger();
+            $append=static function(array $row)use(&$rows,$ledger):void{
                 $sku=(string)($row['sku']??'');
-                if($sku===''||isset($rows[$sku]))throw new \RuntimeException('XML stok kodu boş veya mükerrer; tam katalog doğrulanamadı.');
+                if($sku==='')throw new \RuntimeException('XML stok kodu boş; tam katalog doğrulanamadı.');
+                if(!$ledger->claim($sku))return;
                 $rows[$sku]=$row;
             };
             try{
@@ -247,7 +268,7 @@ final class XmlProfileImportService
             }finally{$reader->close();}
             if(!$rows)throw new \RuntimeException('XML boş; yok olan ürün kararı verilemez.');
             return ['profile_id'=>$profileId,'checked_at'=>date(DATE_ATOM),'sha256'=>hash_file('sha256',$file),
-                'profile'=>$profile,'rows'=>$rows];
+                'profile'=>$profile,'rows'=>$rows,'duplicate_skus'=>$ledger->duplicates()];
         }finally{if($temporary)@unlink($file);}
     }
 
@@ -1075,8 +1096,14 @@ final class XmlProfileImportService
             return $this->upsertVariantFamily($row, $profile);
         }
 
-        $this->seenSkus[(string) $row['sku']] = true;
+        // Aynı stok kodu XML'de tekrar geçerse ilk satır geçerlidir (bkz. XmlRunLedger).
+        if (!$this->ledger->claim((string) $row['sku'])) {
+            return 'skipped';
+        }
         $existing = $this->productModel->findBySku($row['sku']);
+        if ($existing !== false) {
+            $this->ledger->matched((int) $existing['id']);
+        }
         $profileId = (int) $profile['id'];
         $listPrice = (float) ($row['list_price'] ?? 0) > 0 ? (float) $row['list_price'] : (float) $row['base_price'];
 
@@ -1156,6 +1183,7 @@ final class XmlProfileImportService
             }
 
             $productId = $this->productModel->create($yeni);
+            $this->ledger->matched($productId);
             $this->syncImportedAttributes($productId, $row['import_attributes'] ?? []);
             return 'created';
         }
@@ -1168,6 +1196,11 @@ final class XmlProfileImportService
             'name'           => mb_substr($row['name'] !== '' ? $row['name'] : (string) $existing['name'], 0, 490),
             'xml_profile_id' => $profileId,
         ];
+        // Veritabanı kodları harf/aksan duyarsız eşleştirir; yazım XML ile aynı tutulur ki
+        // tam metinle arayan yerler (katalog kontrolü, stok bağlantıları) ürünü bulabilsin.
+        if ((string) $existing['sku'] !== (string) $row['sku']) {
+            $data['sku'] = (string) $row['sku'];
+        }
         if (isset($row['has_variants'])) {
             $data['has_variants'] = (int) $row['has_variants'];
         }
@@ -1469,18 +1502,93 @@ final class XmlProfileImportService
         }
     }
 
+    /** @return array<string, true> Bu profile bağlı mevcut ürünlerin stok kodları. */
+    private function profileSkus(int $profileId): array
+    {
+        $rows = $this->db->fetchAll(
+            'SELECT sku FROM products WHERE store_id=:sid AND xml_profile_id=:pid',
+            ['sid' => $this->tenant->currentStoreId(), 'pid' => $profileId]
+        );
+        $out = [];
+        foreach ($rows as $row) {
+            $out[(string) $row['sku']] = true;
+        }
+        return $out;
+    }
+
+    /** @return array<string, true> Mağazadaki tüm stok kodları, küçük harfle (benzersiz anahtar harf duyarsızdır). */
+    private function storeSkus(): array
+    {
+        $rows = $this->db->fetchAll('SELECT sku FROM products WHERE store_id=:sid', ['sid' => $this->tenant->currentStoreId()]);
+        $out = [];
+        foreach ($rows as $row) {
+            $out[mb_strtolower((string) $row['sku'])] = true;
+        }
+        return $out;
+    }
+
+    /**
+     * XML'deki stok kodları — ürün yazmadan, içe aktarımla aynı çözümleyiciyle okunur.
+     *
+     * @param array<string, mixed> $mapping
+     * @return array<string, true>
+     */
+    private function feedSkus(string $file, array $mapping): array
+    {
+        $itemTag = (string) $mapping['item_tag'];
+        $isTicimax = (bool) ($mapping['_ticimax'] ?? false);
+        $rate = static fn(string $code, float $feedRate): float => $feedRate > 0 ? $feedRate : 1.0;
+        $doc = new \DOMDocument('1.0', 'UTF-8');
+        $reader = $this->openReader($file);
+        $out = [];
+        try {
+            $ok = $reader->read();
+            while ($ok) {
+                if ($reader->nodeType !== \XMLReader::ELEMENT || $reader->name !== $itemTag) {
+                    $ok = $reader->read();
+                    continue;
+                }
+                $node = $reader->expand($doc);
+                $ok = $reader->next();
+                $item = $node === false ? null : simplexml_import_dom($node);
+                if (!($item instanceof \SimpleXMLElement)) {
+                    continue;
+                }
+                try {
+                    $row = $isTicimax ? $this->parseTicimaxItem($item, $rate) : $this->parseGenericItem($item, $mapping);
+                } catch (\Throwable) {
+                    continue;
+                }
+                if ($row === null) {
+                    continue;
+                }
+                if (!empty($row['variants'])) {
+                    foreach ($row['variants'] as $variant) {
+                        if (($variant['sku'] ?? '') !== '') $out[(string) $variant['sku']] = true;
+                    }
+                }
+                if (($row['sku'] ?? '') !== '') {
+                    $out[(string) $row['sku']] = true;
+                }
+            }
+        } finally {
+            $reader->close();
+        }
+        return $out;
+    }
+
     /** Only this tenant and this profile's products may be retired. */
     private function zeroMissingStock(int $profileId): int
     {
-        if ($this->seenSkus === []) return 0;
+        if ($this->ledger->isEmpty()) return 0;
         $store = $this->tenant->currentStoreId();
         $rows = $this->db->fetchAll(
-            'SELECT id,sku FROM products WHERE store_id=:sid AND xml_profile_id=:pid AND stock_qty>0',
+            'SELECT id FROM products WHERE store_id=:sid AND xml_profile_id=:pid AND stock_qty>0',
             ['sid'=>$store, 'pid'=>$profileId]
         );
         $count = 0;
         foreach ($rows as $row) {
-            if (isset($this->seenSkus[(string)$row['sku']])) continue;
+            if ($this->ledger->isMatched((int) $row['id'])) continue;
             $this->db->query(
                 'UPDATE products SET stock_qty=0,missing_stock=1,updated_at=NOW() WHERE id=:id AND store_id=:sid AND xml_profile_id=:pid',
                 ['id'=>$row['id'], 'sid'=>$store, 'pid'=>$profileId]

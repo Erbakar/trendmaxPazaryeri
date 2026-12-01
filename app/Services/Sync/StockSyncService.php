@@ -236,6 +236,16 @@ final class StockSyncService
             $apiResult = ['success' => 0, 'failed' => 0, 'errors' => []];
             foreach ($chunks as $index => $chunk) {
                 $chunkResult = $this->sendStock($slug, $chunk);
+                // 01.12.2026: Hepsiburada 23 parçanın 7'sini "çok sık istek" (429) diye reddetti ve
+                // 7.000 stok bir sonraki tura kaldı. Reddedilen parça bekleyip yeniden denenir.
+                foreach (self::RATE_LIMIT_WAITS as $waitSeconds) {
+                    if ($slug === 'trendyol' || !self::isRateLimited($chunkResult)) {
+                        break;
+                    }
+                    $this->logger->warning("Stok sync ({$slug}): çok sık istek, {$waitSeconds} sn bekleniyor", 'StockSync');
+                    sleep($waitSeconds);
+                    $chunkResult = $this->sendStock($slug, $chunk);
+                }
                 $apiResult['success'] += (int) ($chunkResult['success'] ?? 0);
                 $apiResult['failed']  += (int) ($chunkResult['failed'] ?? 0);
                 $chunkErrors = $chunkResult['errors'] ?? [];
@@ -293,6 +303,26 @@ final class StockSyncService
 
     /** Trendyol dışındaki pazaryerlerine tek istekte gönderilen en fazla kalem. */
     private const CHUNK_SIZE = 1000;
+    /** Hız sınırına takılan parça için yeniden denemeden önceki beklemeler (saniye). */
+    private const RATE_LIMIT_WAITS = [30, 60];
+
+    /**
+     * Parçanın tamamı pazaryerinin hız sınırına takıldıysa true: hiçbir kalem kabul edilmedi,
+     * biraz bekleyip aynı parçayı yeniden göndermek güvenlidir.
+     */
+    public static function isRateLimited(array $apiResult): bool
+    {
+        if ((int) ($apiResult['success'] ?? 0) > 0 || !empty($apiResult['pending'])) {
+            return false;
+        }
+        foreach ($apiResult['errors'] ?? [] as $error) {
+            $text = is_array($error) ? (string) ($error['error'] ?? '') : (string) $error;
+            if (str_contains($text, 'HTTP 429')) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /**
      * Bir parçanın sonucuna göre "gönderildi" diye damgalanabilecek kayıtlar.

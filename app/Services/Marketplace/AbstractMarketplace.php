@@ -19,6 +19,9 @@ use RuntimeException;
 
 abstract class AbstractMarketplace implements MarketplaceInterface
 {
+    /** Pazaryeri bütün denemeleri "çok sık istek" diye reddettiğinde dönen hata metni. */
+    public const RATE_LIMIT_ERROR = 'Pazaryeri çok sık istek nedeniyle reddetti (HTTP 429)';
+
     /** Rate-limit cezasında beklenebilecek azami süre (sn) — üstü anında hata */
     private const RATE_LIMIT_MAX_WAIT_SEC = 120;
 
@@ -289,6 +292,8 @@ abstract class AbstractMarketplace implements MarketplaceInterface
 
                 if ($response['httpCode'] === 429) {
                     $this->logger->warning('Rate limit aşıldı, bekleniyor...', 'MarketplaceAPI', ['url' => $logUrl]);
+                    // Bütün denemeler 429 alırsa hata "API isteği başarısız" diye adsız kalmasın.
+                    $lastException = new RuntimeException(self::RATE_LIMIT_ERROR);
                     $this->sleep($this->retryBaseDelayMs * $attempt * 2);
                     continue;
                 }
@@ -397,6 +402,8 @@ abstract class AbstractMarketplace implements MarketplaceInterface
 
                 if ($response['httpCode'] === 429) {
                     $this->logger->warning("Rate limit aşıldı, bekleniyor...", 'MarketplaceAPI', ['url' => $logUrl]);
+                    // Bütün denemeler 429 alırsa hata "API isteği başarısız" diye adsız kalmasın.
+                    $lastException = new RuntimeException(self::RATE_LIMIT_ERROR);
                     $this->sleep($this->retryBaseDelayMs * $attempt * 2);
                     continue;
                 }

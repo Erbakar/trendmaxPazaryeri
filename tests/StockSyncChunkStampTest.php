@@ -36,4 +36,19 @@ final class StockSyncChunkStampTest extends TestCase
         self::assertSame(['B1|S1|H1', 'B3|S3|H3'],
             StockSyncService::confirmedKeys(['success' => 2, 'failed' => 1, 'errors' => [['merchantSku' => 's2']]], $keys, ['s2']));
     }
+
+    public function testChunkRejectedForTooManyRequestsIsRetried(): void
+    {
+        // 01.12.2026: 23 parçanın 7'si üç denemede de 429 aldı; 7.000 stok bir tur gecikti.
+        $rejected = ['success' => 0, 'failed' => 1000, 'errors' => [['error' => \App\Services\Marketplace\AbstractMarketplace::RATE_LIMIT_ERROR]]];
+        self::assertTrue(StockSyncService::isRateLimited($rejected));
+    }
+
+    public function testOtherFailuresAndAcceptedChunksAreNotRetried(): void
+    {
+        self::assertFalse(StockSyncService::isRateLimited(['success' => 0, 'failed' => 1000, 'errors' => [['error' => 'API hatası (400): geçersiz']]]));
+        self::assertFalse(StockSyncService::isRateLimited(['success' => 1000, 'failed' => 0, 'errors' => []]));
+        // Kısmen kabul edilen parça yeniden gönderilmez: kabul edilen kalemler iki kez gitmesin.
+        self::assertFalse(StockSyncService::isRateLimited(['success' => 400, 'failed' => 600, 'errors' => [['error' => 'HTTP 429']]]));
+    }
 }

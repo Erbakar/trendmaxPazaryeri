@@ -46,13 +46,18 @@ final class XmlStockLinks
             [$sid,$marketplaceId,$barcode,(string)($link['marketplace_sku']??''),$profileId,$sku,$legacy,(string)$link['match_method'],json_encode($link['evidence'],JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR)]);
     }
 
+    /**
+     * Kaynak ürün, ürün tablosunun kendi kuralıyla (harf ve aksan duyarsız) bulunur.
+     * 02.12.2026: tedarikçi "SMR0375-GÜMÜŞ" kodunu "SMR0375-GUMUS" yazmaya başlayınca ürün güncellendi,
+     * ama birebir karşılaştırma kaynağı bulamadı ve stoklu 47 ilan Trendyol'a her turda 0 gönderildi.
+     */
     public function rows(int $marketplaceId = 0): array
     {
         $sid = $this->tenant->currentStoreId();
         return $this->db->fetchAll('SELECT l.*,p.id AS source_product_id,p.stock_qty,p.is_active,p.is_archived,p.missing_stock,
                 old.is_active AS legacy_active,old.is_archived AS legacy_archived,mp.is_active AS listing_active,mp.stock_offset
             FROM marketplace_stock_links l
-            LEFT JOIN products p ON p.store_id=l.store_id AND p.xml_profile_id=l.xml_profile_id AND BINARY p.sku=BINARY l.source_sku
+            LEFT JOIN products p ON p.store_id=l.store_id AND p.xml_profile_id=l.xml_profile_id AND p.sku=l.source_sku COLLATE utf8mb4_unicode_ci
             LEFT JOIN products old ON old.id=l.legacy_product_id AND old.store_id=l.store_id
             LEFT JOIN marketplace_products mp ON mp.product_id=old.id AND mp.store_id=l.store_id AND mp.marketplace_id=l.marketplace_id
             WHERE l.store_id=?'.($marketplaceId ? ' AND l.marketplace_id=?' : ''), $marketplaceId ? [$sid,$marketplaceId] : [$sid]);

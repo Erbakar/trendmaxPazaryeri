@@ -50,6 +50,10 @@ final class XmlStockLinksTest extends TestCase
             // Reappearance automatically binds the previously absent exact source SKU.
             $products->create(['sku'=>'REMOVED','barcode'=>'RETURNED','name'=>'Returned','xml_profile_id'=>$profile,'stock_qty'=>4,'is_active'=>1]);
             self::assertSame(4,$links->guardPayload($payload,1)[1]['quantity']);
+            // Tedarikçi kodun Türkçe harflerini düzleştirince bağlantı kaynağını kaybetmez.
+            $products->create(['sku'=>'KILIF-GUMUS','barcode'=>'TR-NEW','name'=>'Kılıf','xml_profile_id'=>$profile,'stock_qty'=>9,'is_active'=>1]);
+            $links->register(1,$profile,['barcode'=>'TR-LISTING','source_sku'=>'KILIF-GÜMÜŞ','match_method'=>'exact_source_sku','evidence'=>['exact'=>true]]);
+            self::assertSame(9,$links->guardPayload([['barcode'=>'TR-LISTING','quantity'=>0]],1)[0]['quantity']);
             $products->update($legacy,['is_active'=>0]);
             self::assertSame(0,$links->guardPayload($payload,1)[0]['quantity'],'Manual closure is preserved');
             $products->update($legacy,['is_active'=>1]);

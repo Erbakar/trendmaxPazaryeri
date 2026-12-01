@@ -26,6 +26,25 @@ final class TrendyolListingReconciler
         return $byBarcode[0] ?? $bySku[0] ?? null;
     }
 
+    /**
+     * Mutabakatın kullandığı alanlar dışındaki her şeyi (açıklama, görseller, özellikler, ham yanıt) bırakır.
+     * 01.12.2026: 33 bin ilanlık katalog tam kayıtlarla bellekte tutulunca stok/fiyat işleri hosting'in
+     * 1 GB bellek sınırına takılıp sessizce sonlandırılıyor, iş "çalışıyor" görünüp hiç bitmiyordu.
+     */
+    public static function slim(array $product): array
+    {
+        $variant = $product['raw']['variant'] ?? $product['raw'] ?? [];
+        $slim = [
+            'marketplace_sku' => (string)($product['marketplace_sku'] ?? ''),
+            'marketplace_product_id' => (string)($product['marketplace_product_id'] ?? ''),
+            'barcode' => (string)($product['barcode'] ?? ''),
+            'price' => $product['price'] ?? null,
+            'raw' => ['variant' => array_intersect_key(is_array($variant) ? $variant : [], ['blacklisted'=>1,'blacklistReason'=>1,'onSale'=>1])],
+        ];
+        if (array_key_exists('stock', $product)) $slim['stock'] = $product['stock'];
+        return $slim;
+    }
+
     public function run(bool $apply = false, bool $includeCatalog = false): array
     {
         $store = $this->tenant->currentStoreId();
@@ -54,7 +73,8 @@ final class TrendyolListingReconciler
             // applied; absent listings are never disabled or inferred from totals.
             if (empty($response['products']) && $page >= $currentPages) break;
             if ((int)$response['totalElements']>0 && empty($response['products'])) throw new \RuntimeException('Katalog sayfası eksik; eşleştirme yapılmadı.');
-            array_push($remote, ...$response['products']);
+            foreach ($response['products'] as $product) $remote[] = self::slim($product);
+            unset($response);
         }
         $blocked = [];
         foreach ($remote as $item) {

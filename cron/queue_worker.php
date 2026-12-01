@@ -49,7 +49,9 @@ $once        = isset($opts['once']);
 $maxJobs     = isset($opts['max-jobs']) ? (int) $opts['max-jobs'] : 0;       // 0 = sınırsız
 $maxSeconds  = isset($opts['max-seconds']) ? (int) $opts['max-seconds'] : 0; // 0 = sınırsız
 $poll        = isset($opts['poll']) ? max(1, (int) $opts['poll']) : 5;
-$recoverAfter = isset($opts['recover-after']) ? (int) $opts['recover-after'] : 900;
+// 01.12.2026: büyük kataloglu mağazada stok/fiyat işi 15 dakikayı aşıyor; 900 sn eşiği çalışan işi
+// "takılı" sayıp ikinci kez başlatıyor, kopyalar birbirini yavaşlatıp hiçbiri bitmiyordu.
+$recoverAfter = isset($opts['recover-after']) ? (int) $opts['recover-after'] : 3600;
 $workerId    = (string) ($opts['worker-id'] ?? (gethostname() . '-' . getmypid()));
 
 $queue     = $container->get(QueueService::class);

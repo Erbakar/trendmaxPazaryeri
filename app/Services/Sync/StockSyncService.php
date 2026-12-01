@@ -169,6 +169,11 @@ final class StockSyncService
                     continue;
                 }
                 $mapKey = $this->batchKey($barcode, $sku, $mpProductId);
+                if (isset($batchMap[$mapKey])) {
+                    // Aynı ilan iki kez gönderilmez; parça–anahtar eşleşmesi de bire bir kalır.
+                    $result['skipped']++;
+                    continue;
+                }
 
                 $product = $this->productModel->find((int) $mp['product_id']);
                 if ($product === false) {
@@ -220,24 +225,36 @@ final class StockSyncService
             // This is a delta, not the entire catalogue: every changed item can
             // legitimately be sold out. Do not block zero-only stock updates.
 
-            // Pazaryerine gönder
-            $apiResult = match ($slug) {
-                'trendyol'    => $this->trendyolService->updateStock(array_map(
-                    static fn(array $item): array => ['barcode'=>$item['barcode'], 'quantity'=>$item['quantity']],
-                    $batchItems
-                )),
-                'n11'         => $this->n11Service->updateStock($batchItems),
-                'hepsiburada' => $this->hepsiburadaService->updateStock($batchItems),
-                'pazarama'    => $this->pazaramaService->updateStock($batchItems),
-                'pttavm'      => $this->pttavmService->updateStock($batchItems),
-                'ciceksepeti' => $this->ciceksepetiService->updateStock($batchItems),
-                'idefix'      => $this->idefixService->updateStock($batchItems),
-                'amazon'      => $this->amazonService->updateStock($batchItems),
-                'shopify'     => $this->shopifyService->updateStock($batchItems),
-                'woocommerce' => $this->wooCommerceService->updateStock($batchItems),
-                'opencart'    => $this->openCartService->updateStock($batchItems),
-                default       => ['success' => 0, 'failed' => count($batchItems), 'errors' => [['error' => 'Desteklenmeyen pazaryeri']]],
-            };
+            // Pazaryerine gönder. Trendyol tek istekte gider (kendi içinde böler ve sonucu
+            // sonraki katalog okumasında doğrulanır). Diğer pazaryerlerinde liste parçalara
+            // bölünür ve HER PARÇA KENDİ SONUCUYLA damgalanır: 01.12.2026'da 22 bin kalemlik
+            // Hepsiburada gönderiminde tek parçanın hatası bütün gönderimi "damgalanmamış"
+            // bıraktı ve aynı 22 bin stok her turda yeniden gönderildi.
+            $keysByItem = array_keys($batchMap);
+            $chunks = $slug === 'trendyol' ? [$batchItems] : array_chunk($batchItems, self::CHUNK_SIZE);
+            $keyChunks = $slug === 'trendyol' ? [$keysByItem] : array_chunk($keysByItem, self::CHUNK_SIZE);
+            $apiResult = ['success' => 0, 'failed' => 0, 'errors' => []];
+            foreach ($chunks as $index => $chunk) {
+                $chunkResult = $this->sendStock($slug, $chunk);
+                $apiResult['success'] += (int) ($chunkResult['success'] ?? 0);
+                $apiResult['failed']  += (int) ($chunkResult['failed'] ?? 0);
+                $chunkErrors = $chunkResult['errors'] ?? [];
+                foreach ($chunkErrors as $error) {
+                    $apiResult['errors'][] = $error;
+                }
+                if ($slug === 'trendyol') {
+                    $apiResult['pending'] = $chunkResult['pending'] ?? 0;
+                    $apiResult['batch_ids'] = $chunkResult['batch_ids'] ?? [];
+                    // Trendyol only acknowledges a queued request. Its next catalogue read
+                    // confirms the applied stock; never stamp queue acceptance as completion.
+                    continue;
+                }
+                $failedKeys = $this->extractFailedKeys($chunkErrors);
+                foreach (self::confirmedKeys($chunkResult, $keyChunks[$index] ?? [], $failedKeys) as $key) {
+                    // Fiyat bu istekte gönderilmedi — yalnız stok damgalanır.
+                    $this->mpProductModel->updateLastSent($batchMap[$key]['mp_id'], $batchMap[$key]['stock'], null);
+                }
+            }
 
             $result['sent'] = $apiResult['success'];
             $result['failed'] = $apiResult['failed'];
@@ -247,30 +264,12 @@ final class StockSyncService
                 $result['batch_ids'] = $apiResult['batch_ids'] ?? [];
             }
 
-            // SADECE gerçekten gönderilen ve pazaryerince kabul edilen kayıtlar
-            // damgalanır. (Hatalı kaydı damgalamak, bir sonraki senkronda "değişiklik
-            // yok" sayılmasına ve stoğun pazaryerinde sonsuza dek eski kalmasına
-            // yol açıyordu.)
             $failedKeys = $this->extractFailedKeys($apiResult['errors'] ?? []);
-            $stampAll = ($apiResult['failed'] ?? 0) === 0;
-
-            // Trendyol only acknowledges a queued request. Its next catalogue read
-            // confirms the applied stock; never stamp queue acceptance as completion.
-            if ($slug !== 'trendyol' && ($apiResult['success'] ?? 0) > 0) {
-                foreach ($batchMap as $key => $info) {
-                    if (!$stampAll && ($failedKeys === [] || $this->keyIsFailed($key, $failedKeys))) {
-                        continue;
-                    }
-                    // Fiyat bu istekte gönderilmedi — yalnız stok damgalanır.
-                    $this->mpProductModel->updateLastSent($info['mp_id'], $info['stock'], null);
-                }
-            }
-
             foreach ($batchMap as $key => $info) {
-                if ($failedKeys !== [] && $this->keyIsFailed($key, $failedKeys)) {
+                if ($failedKeys !== [] && $this->keyIsFailed((string) $key, $failedKeys)) {
                     $this->mpProductModel->setSyncError(
                         $info['mp_id'],
-                        mb_substr('Stok gönderilemedi: ' . $this->firstErrorFor($key, $apiResult['errors'] ?? []), 0, 500)
+                        mb_substr('Stok gönderilemedi: ' . $this->firstErrorFor((string) $key, $apiResult['errors'] ?? []), 0, 500)
                     );
                 }
             }
@@ -290,6 +289,59 @@ final class StockSyncService
         }
 
         return $result;
+    }
+
+    /** Trendyol dışındaki pazaryerlerine tek istekte gönderilen en fazla kalem. */
+    private const CHUNK_SIZE = 1000;
+
+    /**
+     * Bir parçanın sonucuna göre "gönderildi" diye damgalanabilecek kayıtlar.
+     * Hiçbiri kabul edilmediyse hiçbiri; hata yoksa hepsi; hata varsa yalnız hatalı
+     * olduğu bilinmeyenler — hangi kalemin hatalı olduğu bilinmiyorsa hiçbiri
+     * (hatalı kaydı damgalamak stoğun pazaryerinde eski kalmasına yol açar).
+     *
+     * @param array<string, mixed> $apiResult
+     * @param array<int, string|int> $keys
+     * @param array<int, string> $failedKeys
+     * @return array<int, string|int>
+     */
+    public static function confirmedKeys(array $apiResult, array $keys, array $failedKeys): array
+    {
+        if ((int) ($apiResult['success'] ?? 0) <= 0) {
+            return [];
+        }
+        if ((int) ($apiResult['failed'] ?? 0) === 0) {
+            return array_values($keys);
+        }
+        if ($failedKeys === []) {
+            return [];
+        }
+        return array_values(array_filter($keys, static fn($key): bool => !self::keyMatches((string) $key, $failedKeys)));
+    }
+
+    /**
+     * @param array<int, array<string, mixed>> $items
+     * @return array<string, mixed>
+     */
+    private function sendStock(string $slug, array $items): array
+    {
+        return match ($slug) {
+            'trendyol'    => $this->trendyolService->updateStock(array_map(
+                static fn(array $item): array => ['barcode'=>$item['barcode'], 'quantity'=>$item['quantity']],
+                $items
+            )),
+            'n11'         => $this->n11Service->updateStock($items),
+            'hepsiburada' => $this->hepsiburadaService->updateStock($items),
+            'pazarama'    => $this->pazaramaService->updateStock($items),
+            'pttavm'      => $this->pttavmService->updateStock($items),
+            'ciceksepeti' => $this->ciceksepetiService->updateStock($items),
+            'idefix'      => $this->idefixService->updateStock($items),
+            'amazon'      => $this->amazonService->updateStock($items),
+            'shopify'     => $this->shopifyService->updateStock($items),
+            'woocommerce' => $this->wooCommerceService->updateStock($items),
+            'opencart'    => $this->openCartService->updateStock($items),
+            default       => ['success' => 0, 'failed' => count($items), 'errors' => [['error' => 'Desteklenmeyen pazaryeri']]],
+        };
     }
 
     /**
@@ -328,6 +380,14 @@ final class StockSyncService
      * @param array<int, string> $failedKeys
      */
     private function keyIsFailed(string $batchKey, array $failedKeys): bool
+    {
+        return self::keyMatches($batchKey, $failedKeys);
+    }
+
+    /**
+     * @param array<int, string> $failedKeys
+     */
+    private static function keyMatches(string $batchKey, array $failedKeys): bool
     {
         $parts = array_filter(explode('|', $batchKey));
         foreach ($failedKeys as $failed) {

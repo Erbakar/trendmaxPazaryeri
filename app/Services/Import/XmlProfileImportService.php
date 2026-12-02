@@ -1453,12 +1453,22 @@ final class XmlProfileImportService
      * gönderim reddedildiğinde fark ediyordu. Boş barkod zaten hiçbir işe yaramadığı
      * için stok kodundan türetmek güvenlidir; stok kodu ürün başına benzersizdir.
      */
+    /**
+     * Barcode for a product whose feed has none: its stock code, with the characters marketplaces refuse in a
+     * barcode (space , / ; * % + &) written as "-". Trendyol rejects the whole 50-product request for one such
+     * barcode. A barcode the feed itself supplies is never rewritten.
+     */
+    public static function barcodeFromSku(string $sku): string
+    {
+        return trim((string) preg_replace('/[\s,\/;*%+&]+/u', '-', trim($sku)), '-');
+    }
+
     private function barkodUygula(string $barcode, string $sku = ''): string
     {
         $onek = (string) ($this->profilAyari['barkod_onek'] ?? '');
 
         if ($barcode === '') {
-            $barcode = trim($sku);
+            $barcode = self::barcodeFromSku($sku);
             if ($barcode === '') {
                 return '';
             }

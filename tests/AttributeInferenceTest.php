@@ -125,6 +125,32 @@ final class AttributeInferenceTest extends TestCase
         $this->assertNull(AttributeInference::suggest(['id' => 9, 'name' => 'Menşei', 'values' => [['id' => 1, 'name' => 'CN']]], ['x'], false, true));
     }
 
+    public function testDeclaredOriginCanBeChina(): void
+    {
+        $origin = ['id' => 9, 'name' => 'Menşei', 'required' => true, 'values' => [['id' => 1, 'name' => 'CN'], ['id' => 2, 'name' => 'TR']]];
+        $this->assertSame(['value' => '1', 'option' => 'CN', 'basis' => 'default'], AttributeInference::suggest($origin, ['Ahşap Yapboz'], false, 'CN'));
+        $this->assertSame('1', AttributeInference::suggest(['id' => 9, 'name' => 'Menşei', 'values' => [['id' => 1, 'name' => 'Çin'], ['id' => 2, 'name' => 'Türkiye']]], ['x'], false, 'cn')['value']);
+        $this->assertSame('Çin', AttributeInference::suggest(['id' => 9, 'name' => 'Üretim Yeri', 'allowCustom' => true], ['x'], false, 'CN')['value']);
+        // The product's own value ("Türkiye" in the XML, unmatched against the code list) is kept.
+        $this->assertSame('2', AttributeInference::suggest($origin, ['Türkiye', 'Ahşap Yapboz'], false, 'CN')['value']);
+        $this->assertSame('1', AttributeInference::suggest($origin, ['Çin', 'Ahşap Yapboz'], false, 'TR')['value']);
+        // A country word inside a product name is not an origin statement.
+        $this->assertSame('1', AttributeInference::suggest($origin, ['Türkiye Haritası Yapboz'], false, 'CN')['value']);
+        // Unknown codes declare nothing; other attributes and lists without the country get nothing.
+        $this->assertNull(AttributeInference::suggest($origin, ['x'], false, 'XX'));
+        $this->assertNull(AttributeInference::suggest($this->colour(), ['x'], false, 'CN'));
+        $this->assertNull(AttributeInference::suggest(['id' => 9, 'name' => 'Menşei', 'values' => [['id' => 2, 'name' => 'TR']]], ['x'], false, 'CN'));
+        $this->assertSame(['TR', 'TR', 'CN', '', ''], array_map([AttributeInference::class, 'originCountry'], [true, '1', ' cn ', false, '0']));
+    }
+
+    public function testPlanWithChinaOriginMakesTheProductReady(): void
+    {
+        $origin = ['id' => 9, 'name' => 'Menşei', 'required' => true, 'values' => [['id' => 1, 'name' => 'CN'], ['id' => 2, 'name' => 'TR']]];
+        $plan = AttributeInferenceService::plan(['attribute_mapping_json' => '{}'], [$origin], [['id' => 1, 'sku' => 'A', 'name' => 'Araba']], [], false, 'CN');
+        $this->assertSame(['id:1' => ['9' => '1']], $plan['values']);
+        $this->assertSame(1, $plan['ready']);
+    }
+
     public function testPlanWithOriginMakesTheProductReady(): void
     {
         $attributes = [$this->colour(), ['id' => 9, 'name' => 'Menşei', 'required' => true, 'values' => [['id' => 1, 'name' => 'TR']]]];

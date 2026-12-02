@@ -219,8 +219,9 @@ $unsellableLabels = [
        Rastgele değer seçilmez; adında bir şey yazmayan ürün atlanır. Elle girdiğiniz ürün değerleri değiştirilmez ve işlem geri alınabilir.</p>
     <label class="cmap-infer-check"><input type="checkbox" id="cmapInferNeutral" checked>
         <span>Adında bulunamazsa nötr seçeneği kullan (varsa "Belirtilmemiş", "Çok Renkli", "Unisex", "Diğer"). Kapalıyken yalnız adından okunan değerler yazılır.</span></label>
-    <label class="cmap-infer-check"><input type="checkbox" id="cmapInferOrigin" checked>
-        <span>Menşei boş olan ürünlere Türkiye (TR) yaz. Ürünleriniz Türkiye'de üretilmiyorsa kapatın; ithal ürünün menşeini kategori Özellikler ekranından ayrıca seçin.</span></label>
+    <label class="cmap-infer-check"><select id="cmapInferOrigin" aria-label="Menşei boş olan ürünlere yazılacak ülke">
+            <option value="CN" selected>Çin (CN)</option><option value="TR">Türkiye (TR)</option><option value="">Yazma</option></select>
+        <span>Menşei boş olan ürünlere yazılacak ülke. Ürünün kendi menşei varsa o kullanılır; farklı ülkeden gelen ürünün menşeini kategori Özellikler ekranından ayrıca seçin.</span></label>
     <div class="cmap-infer-actions">
         <button type="button" class="cmap-btn" id="cmapInferPreview"<?= $inferKeys === [] && $inferOwn === [] ? ' disabled' : '' ?>><i data-lucide="search" aria-hidden="true"></i> Önizle (<?= count($inferKeys) ?> kategori<?= $inferOwnTotal > 0 ? ' + ' . number_format($inferOwnTotal, 0, ',', '.') . ' ürüne özel seçim' : '' ?>)</button>
         <button type="button" class="cmap-btn is-primary" id="cmapInferApply" disabled><i data-lucide="check" aria-hidden="true"></i> Uygula</button>
@@ -274,7 +275,7 @@ $unsellableLabels = [
     [neutralBox, originBox].forEach((el) => el.addEventListener('change', function () { if (!busy) applyBtn.disabled = true; }));
 
     async function one(key, apply, ownAfter) {
-        const body = new URLSearchParams({ _csrf_token: CSRF, neutral: neutralBox.checked ? '1' : '0', origin_tr: originBox.checked ? '1' : '0', apply: apply ? '1' : '0' });
+        const body = new URLSearchParams({ _csrf_token: CSRF, neutral: neutralBox.checked ? '1' : '0', origin: originBox.value, apply: apply ? '1' : '0' });
         if (ownAfter !== undefined) body.set('after', String(ownAfter));
         const url = ownAfter !== undefined ? '/categories/attribute-inference/overrides/' + encodeURIComponent(key) : '/categories/mapping/' + encodeURIComponent(key) + '/trendyol-infer';
         const response = await fetch(url, {

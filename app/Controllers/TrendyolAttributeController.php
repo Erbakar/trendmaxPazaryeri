@@ -169,7 +169,7 @@ final class TrendyolAttributeController extends BaseController
         if ($apply && (!$this->authorization()->hasPermission('categories.edit') || !$this->authorization()->hasPermission('products.edit'))) $this->error('Kategori ve ürün düzenleme yetkisi gerekli.',403);
         @set_time_limit(120);
         try {
-            $this->success($this->container->get(\App\Services\Catalog\AttributeInferenceService::class)->run((string)$id, $request->post('neutral','') === '1', $apply, $request->post('origin_tr','') === '1', self::chosenDefaults($request)));
+            $this->success($this->container->get(\App\Services\Catalog\AttributeInferenceService::class)->run((string)$id, $request->post('neutral','') === '1', $apply, self::declaredOrigin($request), self::chosenDefaults($request)));
         } catch (\Throwable $e) {
             $this->error('Çıkarım yapılamadı: '.\App\Services\Catalog\AttributeIssueReport::publicError($e), 422);
         }
@@ -185,10 +185,16 @@ final class TrendyolAttributeController extends BaseController
         @set_time_limit(120);
         try {
             $this->success($this->container->get(\App\Services\Catalog\AttributeInferenceService::class)->runOverrides((int)$categoryId, max(0,$request->integer('after')), 150,
-                $request->post('neutral','') === '1', $apply, $request->post('origin_tr','') === '1', self::chosenDefaults($request)));
+                $request->post('neutral','') === '1', $apply, self::declaredOrigin($request), self::chosenDefaults($request)));
         } catch (\Throwable $e) {
             $this->error('Çıkarım yapılamadı: '.\App\Services\Catalog\AttributeIssueReport::publicError($e), 422);
         }
+    }
+    /** Country the store declares for products that say nothing about their origin: origin=TR|CN (origin_tr=1 is the older form of TR). */
+    private static function declaredOrigin(Request $request): string
+    {
+        $origin = \App\Services\Catalog\AttributeInference::originCountry((string)$request->post('origin', ''));
+        return $origin !== '' ? $origin : ($request->post('origin_tr','') === '1' ? 'TR' : '');
     }
     /** {"<trendyol category id>": {"<attribute id>": "<option id or text>"}} from the request; anything else is dropped. */
     private static function chosenDefaults(Request $request): array

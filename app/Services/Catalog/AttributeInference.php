@@ -25,8 +25,11 @@ final class AttributeInference
         'color' => ['cok renkli', 'karisik renkli', 'karisik', 'multicolor'],
         'cinsiyet' => ['unisex'],
     ];
-    /** Names of the Türkiye option in an origin list. */
-    private const ORIGIN_TR = ['tr', 'turkiye', 'turkiye tr', 'tr turkiye'];
+    /** Names of a country's option in an origin list, by the country the store declares; the first is the free-text wording. */
+    private const ORIGINS = [
+        'TR' => ['text' => 'Türkiye', 'names' => ['tr', 'turkiye', 'turkiye tr', 'tr turkiye']],
+        'CN' => ['text' => 'Çin', 'names' => ['cn', 'cin', 'cin cn', 'cn cin', 'china', 'cin halk cumhuriyeti']],
+    ];
     /** Last resort for a silent text. */
     private const OTHER = ['diger'];
     /** Colour words for the free-text colour field: key as mapKey() writes it => display name. */
@@ -39,13 +42,22 @@ final class AttributeInference
 
     /**
      * @param list<string> $texts most specific first (unmatched XML value, then product name)
-     * @param bool $originTr the store states its products are made in Türkiye: an empty origin becomes TR
+     * @param bool|string $originTr the country the store states its products are made in ('TR', 'CN'; true = 'TR'):
+     *        an empty origin becomes that country
      * @return array{value:string,option:string,basis:string}|null basis: text | text_multi | neutral | default
      */
-    public static function suggest(array $attribute, array $texts, bool $allowNeutral, bool $originTr = false, ?array $prepared = null): ?array
+    public static function suggest(array $attribute, array $texts, bool $allowNeutral, bool|string $originTr = false, ?array $prepared = null): ?array
     {
         $prepared ??= self::prepare($attribute);
-        if ($originTr && self::isOrigin($attribute)) return self::originTr($attribute, $prepared);
+        $country = self::originCountry($originTr);
+        if ($country !== '' && self::isOrigin($attribute)) {
+            // A value the product itself carries ("Türkiye", "CN") wins over the store-wide declaration.
+            foreach ($texts as $text) {
+                $said = TrendyolAttributeResolver::mapKey((string)$text);
+                foreach (self::ORIGINS as $code => $known) if (in_array($said, $known['names'], true)) return self::originOption($attribute, $prepared, $code);
+            }
+            return self::originOption($attribute, $prepared, $country);
+        }
         if (!empty($attribute['allowCustom'])) return self::isColour($attribute) ? self::colourText($texts, $allowNeutral) : null;
         if (empty($attribute['values'])) return null;
         foreach ($texts as $text) {
@@ -122,7 +134,7 @@ final class AttributeInference
      */
     public static function prepare(array $attribute): array
     {
-        $wanted = array_flip(array_merge(self::UNKNOWN, self::OTHER, self::ORIGIN_TR, ...array_values(self::MIXED)));
+        $wanted = array_flip(array_merge(self::UNKNOWN, self::OTHER, ...array_column(self::ORIGINS, 'names'), ...array_values(self::MIXED)));
         $index = []; $named = [];
         foreach ($attribute['values'] ?? [] as $option) {
             $key = TrendyolAttributeResolver::mapKey((string)($option['name'] ?? ''));
@@ -164,12 +176,21 @@ final class AttributeInference
         return str_contains($name, ' mensei ') || str_contains($name, ' mense ') || str_contains($name, ' uretim yeri ');
     }
 
-    /** The Türkiye option of an origin list (Trendyol lists country codes), or the word itself for free text. */
-    private static function originTr(array $attribute, array $prepared): ?array
+    /** 'TR' or 'CN' for a declared origin (true and '1' mean Türkiye, as the first version of the option did); '' otherwise. */
+    public static function originCountry(bool|string $origin): string
     {
-        if (!empty($attribute['allowCustom'])) return ['value' => 'Türkiye', 'option' => 'Türkiye', 'basis' => 'default'];
+        if ($origin === true || $origin === '1') return 'TR';
+        $code = is_string($origin) ? strtoupper(trim($origin)) : '';
+        return isset(self::ORIGINS[$code]) ? $code : '';
+    }
+
+    /** The country's option of an origin list (Trendyol lists country codes), or the word itself for free text. */
+    private static function originOption(array $attribute, array $prepared, string $country): ?array
+    {
+        $text = self::ORIGINS[$country]['text'];
+        if (!empty($attribute['allowCustom'])) return ['value' => $text, 'option' => $text, 'basis' => 'default'];
         $named = $prepared['named'];
-        foreach (self::ORIGIN_TR as $want) if (isset($named[$want])) return $named[$want] + ['basis' => 'default'];
+        foreach (self::ORIGINS[$country]['names'] as $want) if (isset($named[$want])) return $named[$want] + ['basis' => 'default'];
         return null;
     }
 

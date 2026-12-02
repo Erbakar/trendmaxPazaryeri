@@ -20,7 +20,7 @@ final class AttributeInferenceService
      * @return array{checked:int,blocked:int,ready:int,written:int,attributes:array<string,array{name:string,text:int,neutral:int,none:int,samples:list<string>}>}
      */
     /** @param array<string,array<string,string>> $chosen Trendyol category id => [attribute id => value] */
-    public function run(string $key, bool $allowNeutral, bool $apply, bool $originTr = false, array $chosen = []): array
+    public function run(string $key, bool $allowNeutral, bool $apply, bool|string $originTr = false, array $chosen = []): array
     {
         $empty = ['checked' => 0, 'blocked' => 0, 'ready' => 0, 'written' => 0, 'attributes' => [], 'unresolved' => []];
         $mid = $this->report->marketplace();
@@ -52,7 +52,7 @@ final class AttributeInferenceService
      * @param array<string,string> $chosen attribute id => value the user chose for this Trendyol category, used
      *        only when the product itself says nothing (see unresolved in the result for what is still open)
      */
-    public static function plan(array $mapping, array $attributes, array $products, array $locals, bool $allowNeutral, bool $originTr = false, array $chosen = []): array
+    public static function plan(array $mapping, array $attributes, array $products, array $locals, bool $allowNeutral, bool|string $originTr = false, array $chosen = []): array
     {
         $attributes = TrendyolAttributeResolver::withOptionIndex($attributes);
         $byId = []; $prepared = [];
@@ -134,7 +134,7 @@ final class AttributeInferenceService
      * last_id as $after until done.
      * @return array{processed:int,last_id:int,done:bool,checked:int,blocked:int,ready:int,written:int,attributes:array}
      */
-    public function runOverrides(int $categoryId, int $after, int $limit, bool $allowNeutral, bool $apply, bool $originTr = false, array $chosen = []): array
+    public function runOverrides(int $categoryId, int $after, int $limit, bool $allowNeutral, bool $apply, bool|string $originTr = false, array $chosen = []): array
     {
         $out = ['processed' => 0, 'last_id' => $after, 'done' => true, 'checked' => 0, 'blocked' => 0, 'ready' => 0, 'written' => 0, 'attributes' => [], 'unresolved' => []];
         $mid = $this->report->marketplace();

@@ -34,6 +34,11 @@ use App\Services\PriceRuleEngine;
 
 final class PriceSyncService
 {
+    /** Trendyol dışındaki pazaryerlerine fiyat bu büyüklükte parçalarla gider; her parça ayrı damgalanır. */
+    private const CHUNK_SIZE = 1000;
+    /** Hız sınırına takılan parça için yeniden denemeden önceki beklemeler (saniye). */
+    private const RATE_LIMIT_WAITS = [30, 60];
+
     public function __construct(
         private readonly Marketplace $marketplaceModel,
         private readonly MarketplaceProduct $mpProductModel,
@@ -175,6 +180,11 @@ final class PriceSyncService
                     continue;
                 }
                 $mapKey = implode('|', [$barcode, $sku, $mpProductId]);
+                if (isset($batchMap[$mapKey])) {
+                    // Aynı ilan iki kez gönderilmez; parça–anahtar eşleşmesi de bire bir kalır.
+                    $result['skipped']++;
+                    continue;
+                }
 
                 $calculatedStock = max(0, (int) $product['stock_qty'] - (int) $mp['stock_offset']);
 
@@ -215,23 +225,38 @@ final class PriceSyncService
                     return $result;
                 }
 
-                $apiResult = match ($slug) {
-                    'trendyol'    => $this->trendyolService->updatePrice(array_map(
-                        static fn(array $item): array => ['barcode'=>$item['barcode'], 'salePrice'=>$item['salePrice'], 'listPrice'=>$item['listPrice']],
-                        $batchItems
-                    )),
-                    'n11'         => $this->n11Service->updatePrice($batchItems),
-                    'hepsiburada' => $this->hepsiburadaService->updatePrice($batchItems),
-                    'pazarama'    => $this->pazaramaService->updatePrice($batchItems),
-                    'pttavm'      => $this->pttavmService->updatePrice($batchItems),
-                    'ciceksepeti' => $this->ciceksepetiService->updatePrice($batchItems),
-                    'idefix'      => $this->idefixService->updatePrice($batchItems),
-                    'amazon'      => $this->amazonService->updatePrice($batchItems),
-                    'shopify'     => $this->shopifyService->updatePrice($batchItems),
-                    'woocommerce' => $this->wooCommerceService->updatePrice($batchItems),
-                    'opencart'    => $this->openCartService->updatePrice($batchItems),
-                    default       => ['success' => 0, 'failed' => count($batchItems), 'errors' => []],
-                };
+                // Trendyol tek istekte gider (kendi içinde böler; gerçek fiyat sonraki katalog okumasında
+                // doğrulanır). Diğer pazaryerlerinde liste parçalara bölünür ve HER PARÇA KENDİ SONUCUYLA
+                // damgalanır: 01–02.12.2026'da 6.557 kalemlik Hepsiburada fiyat gönderiminde iki parça
+                // "çok sık istek" (429) reddi alınca hiçbir fiyat damgalanmadı ve aynı 6.557 fiyat her
+                // 30 dakikada yeniden gönderildi; reddedilen 1.557 ilanın fiyatı hiç güncellenmedi.
+                $keysByItem = array_keys($batchMap);
+                $chunked = $slug !== 'trendyol';
+                $chunks = $chunked ? array_chunk($batchItems, self::CHUNK_SIZE) : [$batchItems];
+                $keyChunks = $chunked ? array_chunk($keysByItem, self::CHUNK_SIZE) : [$keysByItem];
+                $apiResult = ['success' => 0, 'failed' => 0, 'errors' => []];
+                $stampKeys = [];
+                foreach ($chunks as $index => $chunk) {
+                    $chunkResult = $this->sendPrice($slug, $chunk);
+                    foreach (self::RATE_LIMIT_WAITS as $waitSeconds) {
+                        if (!$chunked || !StockSyncService::isRateLimited($chunkResult)) {
+                            break;
+                        }
+                        $this->logger->warning("Fiyat sync ({$slug}): çok sık istek, {$waitSeconds} sn bekleniyor", 'PriceSync');
+                        sleep($waitSeconds);
+                        $chunkResult = $this->sendPrice($slug, $chunk);
+                    }
+                    $apiResult['success'] += (int) ($chunkResult['success'] ?? 0);
+                    $apiResult['failed']  += (int) ($chunkResult['failed'] ?? 0);
+                    $chunkErrors = $chunkResult['errors'] ?? [];
+                    foreach ($chunkErrors as $error) {
+                        $apiResult['errors'][] = $error;
+                    }
+                    $chunkFailedKeys = $this->extractFailedKeys($chunkErrors);
+                    foreach (StockSyncService::confirmedKeys($chunkResult, $keyChunks[$index] ?? [], $chunkFailedKeys) as $key) {
+                        $stampKeys[] = $key;
+                    }
+                }
 
                 $result['sent'] = $apiResult['success'];
                 $result['failed'] = $apiResult['failed'];
@@ -242,15 +267,8 @@ final class PriceSyncService
                 // "değişiklik yok" görüp hiçbir şey göndermiyor, pazaryerindeki
                 // stok güncellenmiyordu. Artık yalnız fiyat damgalanır.
                 $failedKeys = $this->extractFailedKeys($apiResult['errors'] ?? []);
-                $stampAll = ($apiResult['failed'] ?? 0) === 0;
-
-                if (($apiResult['success'] ?? 0) > 0) {
-                    foreach ($batchMap as $key => $info) {
-                        if (!$stampAll && ($failedKeys === [] || $this->keyIsFailed($key, $failedKeys))) {
-                            continue;
-                        }
-                        $this->mpProductModel->updateLastSent($info['mp_id'], null, $info['price']);
-                    }
+                foreach ($stampKeys as $key) {
+                    $this->mpProductModel->updateLastSent($batchMap[$key]['mp_id'], null, $batchMap[$key]['price']);
                 }
 
                 foreach ($batchMap as $key => $info) {
@@ -297,6 +315,33 @@ final class PriceSyncService
         }
 
         return array_values(array_unique($keys));
+    }
+
+    /**
+     * Bir fiyat listesini pazaryerine gönderir.
+     *
+     * @param array<int, array<string, mixed>> $items
+     * @return array<string, mixed>
+     */
+    private function sendPrice(string $slug, array $items): array
+    {
+        return match ($slug) {
+            'trendyol'    => $this->trendyolService->updatePrice(array_map(
+                static fn(array $item): array => ['barcode'=>$item['barcode'], 'salePrice'=>$item['salePrice'], 'listPrice'=>$item['listPrice']],
+                $items
+            )),
+            'n11'         => $this->n11Service->updatePrice($items),
+            'hepsiburada' => $this->hepsiburadaService->updatePrice($items),
+            'pazarama'    => $this->pazaramaService->updatePrice($items),
+            'pttavm'      => $this->pttavmService->updatePrice($items),
+            'ciceksepeti' => $this->ciceksepetiService->updatePrice($items),
+            'idefix'      => $this->idefixService->updatePrice($items),
+            'amazon'      => $this->amazonService->updatePrice($items),
+            'shopify'     => $this->shopifyService->updatePrice($items),
+            'woocommerce' => $this->wooCommerceService->updatePrice($items),
+            'opencart'    => $this->openCartService->updatePrice($items),
+            default       => ['success' => 0, 'failed' => count($items), 'errors' => []],
+        };
     }
 
     /**

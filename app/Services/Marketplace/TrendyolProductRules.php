@@ -56,6 +56,14 @@ final class TrendyolProductRules
             $errors[]='Trendyol görselleri HTTPS adresi olmalı. Ürünün görsel adreslerini güncelleyin.';break;
         }
         if(mb_strlen((string)($product['description']??''))>30000) $errors[]='Trendyol açıklaması en fazla 30.000 karakter olabilir. Ürün açıklamasını kısaltın.';
+        // Trendyol rejects the whole request for one such barcode, taking the other products of the batch with it.
+        $barcode=trim((string)($product['barcode']??''));
+        if($barcode!==''&&!self::barcodeAccepted($barcode)) $errors[]="Barkod ('{$barcode}') Trendyol'un kabul etmediği karakter içeriyor (boşluk , / ; * % + &). Ürünün Barkod alanını düzeltin.";
         return $errors;
+    }
+    /** Characters Trendyol names in product.create.request.barcode.not.valid. */
+    public static function barcodeAccepted(string $barcode): bool
+    {
+        return preg_match('/[\s,\/;*%+&]/u', $barcode) !== 1;
     }
 }

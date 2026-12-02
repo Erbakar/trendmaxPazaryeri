@@ -1456,7 +1456,7 @@ final class XmlProfileImportService
     /**
      * Barcode for a product whose feed has none: its stock code, with the characters marketplaces refuse in a
      * barcode (space , / ; * % + &) written as "-". Trendyol rejects the whole 50-product request for one such
-     * barcode. A barcode the feed itself supplies is never rewritten.
+     * barcode. A barcode of its own that the feed supplies is never rewritten.
      */
     public static function barcodeFromSku(string $sku): string
     {
@@ -1467,7 +1467,8 @@ final class XmlProfileImportService
     {
         $onek = (string) ($this->profilAyari['barkod_onek'] ?? '');
 
-        if ($barcode === '') {
+        // Some feeds repeat the stock code in the barcode tag ("8,2644,36"); that is a derived barcode too.
+        if ($barcode === '' || strcasecmp(trim($barcode), trim($sku)) === 0) {
             $barcode = self::barcodeFromSku($sku);
             if ($barcode === '') {
                 return '';

@@ -1313,4 +1313,24 @@ final class Product extends BaseModel
         $updateData['updated_at'] = date('Y-m-d H:i:s');
         return $this->update($productId, $updateData);
     }
+
+    /**
+     * Ürünleri kimliğe göre toplu okur (find() ile aynı satırlar, mağazaya sınırlı).
+     * Stok/fiyat senkronunda kalem başına find() binlerce sorgu demekti.
+     *
+     * @param array<int, int|string> $ids
+     * @return array<int, array<string, mixed>> id => satır
+     */
+    public function findManyByIds(array $ids): array
+    {
+        $ids = array_values(array_unique(array_filter(array_map('intval', $ids), static fn(int $id): bool => $id > 0)));
+        $rows = [];
+        foreach (array_chunk($ids, 1000) as $chunk) {
+            $marks = implode(',', array_fill(0, count($chunk), '?'));
+            foreach ($this->db->fetchAll("SELECT * FROM `{$this->table}` WHERE `{$this->primaryKey}` IN ($marks) AND `store_id` = ?", [...$chunk, $this->tenantId()]) as $row) {
+                $rows[(int) $row[$this->primaryKey]] = $row;
+            }
+        }
+        return $rows;
+    }
 }

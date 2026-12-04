@@ -43,6 +43,25 @@ final class MarketplaceProduct extends BaseModel
     }
 
     /**
+     * Fiyat motorunun ürün bazlı kural için okuduğu alanlar, bir pazaryerindeki bütün ürünler için.
+     * Aynı ürün için birden çok satır varsa findByProductAndMarketplace gibi ilk satır kullanılır.
+     *
+     * @return array<int, array<string, mixed>> product_id => satır
+     */
+    public function ruleFieldsForMarketplace(int $marketplaceId): array
+    {
+        $rows = [];
+        foreach ($this->rawQuery(
+            'SELECT id, product_id, marketplace_id, price_rule_type, price_rule_value
+             FROM marketplace_products WHERE marketplace_id = :mid AND store_id = :store_id ORDER BY id ASC',
+            ['mid' => $marketplaceId, 'store_id' => $this->tenantId()]
+        ) as $row) {
+            $rows[(int) $row['product_id']] ??= $row;
+        }
+        return $rows;
+    }
+
+    /**
      * Pazaryeri SKU ile bul
      *
      * @return array<string, mixed>|false

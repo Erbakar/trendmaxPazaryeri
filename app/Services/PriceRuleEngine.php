@@ -32,6 +32,69 @@ final class PriceRuleEngine
     ) {}
 
     /**
+     * Toplu hesaplama sırasında kurallar, ürün bazlı kural alanları, XML profil ayarları ve
+     * pazaryeri kaydı bir kez okunur. Eskiden her ürün için 10'dan fazla sorgu atılıyordu
+     * (16 bin ürünlük fiyat işinde ~200 bin sorgu). Önbellek yalnız beginBatch/endBatch
+     * arasında yaşar; işleyicinin sıradaki işi güncel ayarları yeniden okur.
+     *
+     * @var array{mid:int, mp:?array<int, array<string, mixed>>, rules:?array<int, array<string, mixed>>, profiles:array<int, array<string, mixed>>, marketplace:array<string, mixed>|false|null}|null
+     */
+    private ?array $batch = null;
+
+    public function beginBatch(int $marketplaceId): void
+    {
+        $this->batch = ['mid' => $marketplaceId, 'mp' => null, 'rules' => null, 'profiles' => [], 'marketplace' => null];
+    }
+
+    public function endBatch(): void
+    {
+        $this->batch = null;
+    }
+
+    private function inBatch(int $marketplaceId): bool
+    {
+        return $this->batch !== null && $this->batch['mid'] === $marketplaceId;
+    }
+
+    /** @return array<string, mixed>|false */
+    private function productRuleFields(int $productId, int $marketplaceId): array|false
+    {
+        if (!$this->inBatch($marketplaceId)) {
+            return $this->mpProductModel->findByProductAndMarketplace($productId, $marketplaceId);
+        }
+        $this->batch['mp'] ??= $this->mpProductModel->ruleFieldsForMarketplace($marketplaceId);
+        return $this->batch['mp'][$productId] ?? false;
+    }
+
+    /** @return array<string, mixed>|false */
+    private function bestRule(int $marketplaceId, int $productId, ?int $categoryId): array|false
+    {
+        if (!$this->inBatch($marketplaceId)) {
+            return $this->priceRuleModel->findBestRule($marketplaceId, $productId, $categoryId);
+        }
+        $this->batch['rules'] ??= $this->priceRuleModel->getByMarketplace($marketplaceId);
+        return \App\Models\PriceRule::pickBest($this->batch['rules'], $productId, $categoryId);
+    }
+
+    /** @return array<string, mixed> */
+    private function profile(int $profileId): array
+    {
+        if ($this->batch === null) {
+            return $this->profileSettings->forProfile($profileId);
+        }
+        return $this->batch['profiles'][$profileId] ??= $this->profileSettings->forProfile($profileId);
+    }
+
+    /** @return array<string, mixed>|false */
+    private function marketplace(int $marketplaceId): array|false
+    {
+        if (!$this->inBatch($marketplaceId)) {
+            return $this->marketplaceModel->find($marketplaceId);
+        }
+        return $this->batch['marketplace'] ??= $this->marketplaceModel->find($marketplaceId);
+    }
+
+    /**
      * Ürünün belirli pazaryerine gönderilecek fiyatını hesapla
      *
      * Kural hiyerarşisi (en spesifik önce):
@@ -61,7 +124,7 @@ final class PriceRuleEngine
         $calculatedPrice = $basePrice;
 
         // ─── 1. Ürün bazlı marketplace kural ──────────────
-        $mpProduct = $this->mpProductModel->findByProductAndMarketplace($productId, $marketplaceId);
+        $mpProduct = $this->productRuleFields($productId, $marketplaceId);
         if ($mpProduct !== false) {
             $ruleType = PriceRuleType::tryFrom($mpProduct['price_rule_type'] ?? 'none');
 
@@ -74,7 +137,7 @@ final class PriceRuleEngine
         // A saved XML profit rule must also apply to API/worker paths, not only UI prefill.
         $profileId = (int)($product['xml_profile_id'] ?? 0);
         if ($ruleApplied === 'none' && $profileId > 0) {
-            $profit = $this->profileSettings->forProfile($profileId);
+            $profit = $this->profile($profileId);
             if ((float)$profit['kar_degeri'] > 0) {
                 $type = $profit['kar_tipi'] === 'tutar' ? PriceRuleType::FIXED_INCREASE : PriceRuleType::PERCENT_INCREASE;
                 $calculatedPrice = $type->apply($costPrice > 0 ? $costPrice : $basePrice, (float)$profit['kar_degeri']);
@@ -84,7 +147,7 @@ final class PriceRuleEngine
 
         // ─── 2-4. Genel fiyat kuralları (eğer ürün bazlı kural yoksa) ──
         if ($ruleApplied === 'none') {
-            $rule = $this->priceRuleModel->findBestRule($marketplaceId, $productId, $categoryId);
+            $rule = $this->bestRule($marketplaceId, $productId, $categoryId);
 
             if ($rule !== false) {
                 $direction = $rule['direction'] ?? 'increase';
@@ -154,12 +217,12 @@ final class PriceRuleEngine
     {
         $profileId = (int) ($product['xml_profile_id'] ?? 0);
         if ($profileId > 0) {
-            $settings = $this->profileSettings->forProfile($profileId);
+            $settings = $this->profile($profileId);
             if ($settings['kargo_tutari'] !== null) {
                 return $settings['kargo_tutari'];
             }
         }
-        $marketplace = $this->marketplaceModel->find($marketplaceId);
+        $marketplace = $this->marketplace($marketplaceId);
         $extra = json_decode((string)($marketplace['extra_config_json'] ?? '{}'), true) ?: [];
         return max(0.0, round((float)($extra['shipping_price_addition'] ?? 0), 2));
     }

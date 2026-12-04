@@ -53,7 +53,7 @@ final class StockSyncService
         private readonly PriceRuleEngine $priceEngine,
         private readonly Logger $logger,
         private readonly \App\Core\TenantContext $tenant,
-        private readonly \App\Services\TrendyolListingReconciler $listingReconciler,
+        private readonly \App\Services\TrendyolCatalogSnapshot $catalog,
         private readonly \App\Services\XmlStockLinks $stockLinks,
     ) {}
 
@@ -138,7 +138,8 @@ final class StockSyncService
             $blocked = [];
             $linkedItems = [];
             if ($slug === 'trendyol') {
-                $remote = $this->listingReconciler->run(true);
+                // Katalog en fazla saatte bir okunur; elle başlatılan senkron her zaman taze okur.
+                $remote = $this->catalog->get($triggeredBy === 'manual');
                 $blocked = $remote['blocked_barcodes'];
                 $this->stockLinks->refreshLegacyStock();
                 $linkedItems = $this->stockLinks->items($marketplaceId);
@@ -151,6 +152,12 @@ final class StockSyncService
                 $this->syncLogModel->finish($logId, 'success', 0, 0);
                 return $result;
             }
+
+            // Fiyat yalnız Trendyol dışındaki pazaryerlerinde stokla birlikte gider. Ürünler tek
+            // sorguyla okunur (eskiden kalem başına bir sorgu atılıyordu). Trendyol'da ürün satırı
+            // getStockChanged'in JOIN'inden zaten gelir.
+            $products = $slug === 'trendyol' ? [] : $this->productModel->findManyByIds(array_column($changedProducts, 'product_id'));
+            $this->priceEngine->beginBatch($marketplaceId);
 
             // Batch halinde gönder
             $batchItems = [];
@@ -175,8 +182,8 @@ final class StockSyncService
                     continue;
                 }
 
-                $product = $this->productModel->find((int) $mp['product_id']);
-                if ($product === false) {
+                $product = $slug === 'trendyol' ? null : ($products[(int) $mp['product_id']] ?? null);
+                if ($slug !== 'trendyol' && $product === null) {
                     $result['skipped']++;
                     continue;
                 }
@@ -296,6 +303,8 @@ final class StockSyncService
             $this->syncLogModel->finish($logId, 'failed', 0, 0, 1, [['error' => $e->getMessage()]]);
             $this->logger->error("Stok sync hatası ({$slug}): " . $e->getMessage(), 'StockSync');
             throw $e;
+        } finally {
+            $this->priceEngine->endBatch();
         }
 
         return $result;

@@ -32,6 +32,33 @@ final class PriceRule extends BaseModel
     }
 
     /**
+     * findBestRule ile aynı seçim, önceden okunmuş kurallar üzerinde (getByMarketplace sırasıyla:
+     * priority ASC, id ASC). Önce ürüne özel, sonra kategoriye özel, sonra genel kural.
+     *
+     * @param array<int, array<string, mixed>> $rules
+     * @return array<string, mixed>|false
+     */
+    public static function pickBest(array $rules, int $productId, ?int $categoryId): array|false
+    {
+        $first = static function (string $applyTo, ?int $reference) use ($rules): array|false {
+            foreach ($rules as $rule) {
+                if ((int) ($rule['is_active'] ?? 1) !== 1 || ($rule['apply_to'] ?? '') !== $applyTo) {
+                    continue;
+                }
+                if ($reference !== null && (int) ($rule['reference_id'] ?? 0) !== $reference) {
+                    continue;
+                }
+                return $rule;
+            }
+            return false;
+        };
+
+        return $first('product', $productId)
+            ?: ($categoryId !== null ? $first('category', $categoryId) : false)
+            ?: $first('all', null);
+    }
+
+    /**
      * Ürün için en uygun kuralı bul (hiyerarşik)
      *
      * @return array<string, mixed>|false

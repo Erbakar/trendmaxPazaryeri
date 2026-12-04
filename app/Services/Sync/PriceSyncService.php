@@ -58,7 +58,7 @@ final class PriceSyncService
         private readonly PriceRuleEngine $priceEngine,
         private readonly Logger $logger,
         private readonly \App\Core\TenantContext $tenant,
-        private readonly \App\Services\TrendyolListingReconciler $listingReconciler,
+        private readonly \App\Services\TrendyolCatalogSnapshot $catalog,
         private readonly \App\Services\XmlLinkedPrices $linkedPrices,
     ) {}
 
@@ -140,20 +140,24 @@ final class PriceSyncService
             // Newly approved listings must be matched before selecting sync targets.
             // This also reads the real remote price so rejected or externally changed
             // prices are retried rather than skipped using an HTTP acceptance stamp.
-            $linkedPrices=[];$approved=[];
+            $linkedPrices=[];$approved=[];$observed=[];
             if ($slug === 'trendyol') {
-                $observed=$this->listingReconciler->run(true,true);
+                // Katalog en fazla saatte bir okunur; elle başlatılan senkron her zaman taze okur.
+                $observed=$this->catalog->get($triggeredBy === 'manual');
                 $approved=array_column($observed['approved_inventory'],null,'barcode');
                 $linkedPrices=$this->linkedPrices->all($marketplaceId);
             }
             $mpProducts = $this->mpProductModel->getActiveForMarketplace($marketplaceId);
+            // Ürünler tek sorguyla, fiyat kuralları ve ayarlar bu iş boyunca bir kez okunur.
+            $products = $this->productModel->findManyByIds(array_column($mpProducts, 'product_id'));
+            $this->priceEngine->beginBatch($marketplaceId);
 
             $batchItems = [];
             $batchMap = [];
 
             foreach ($mpProducts as $mp) {
-                $product = $this->productModel->find((int) $mp['product_id']);
-                if ($product === false) {
+                $product = $products[(int) $mp['product_id']] ?? null;
+                if ($product === null) {
                     $result['skipped']++;
                     continue;
                 }
@@ -288,6 +292,8 @@ final class PriceSyncService
             $this->syncLogModel->finish($logId, 'failed', 0, 0, 1, [['error' => $e->getMessage()]]);
             $this->logger->error("Fiyat sync hatası ({$slug}): " . $e->getMessage(), 'PriceSync');
             throw $e;
+        } finally {
+            $this->priceEngine->endBatch();
         }
 
         return $result;

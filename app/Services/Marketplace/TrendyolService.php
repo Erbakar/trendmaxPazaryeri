@@ -330,6 +330,7 @@ final class TrendyolService extends AbstractMarketplace
                 } else {
                     // Keep the existing price-only transport contract.
                     $totalSuccess += count($chunk);
+                    $this->logRejectedPrices((string)($response['batchRequestId'] ?? ''), count($chunk));
                 }
             } catch (\Throwable $e) {
                 $totalFailed += count($chunk);
@@ -1318,6 +1319,36 @@ final class TrendyolService extends AbstractMarketplace
      *
      * @return array<string, mixed>
      */
+    /**
+     * Yalnız teşhis: fiyat gönderiminde Trendyol'un reddettiği kalemleri ve en sık sebepleri günlüğe yazar.
+     * 04.12.2026: mağaza 1'in fiyat işi gün boyu her turda aynı 602 ürünü gönderiyordu; Trendyol fiyatı
+     * kabul etmeyince katalogdaki fiyat değişmiyor ve ürün bir sonraki turda yine seçiliyordu. Sebep
+     * görünmüyordu. Sayımlar ve damgalar bu sonuçtan etkilenmez.
+     */
+    private function logRejectedPrices(string $batch, int $size): void
+    {
+        if ($batch === '') return;
+        try {
+            $status = $this->getBatchStatus($batch);
+            $failed = 0; $reasons = []; $samples = [];
+            foreach ($status['items'] ?? [] as $item) {
+                if (strtoupper((string)($item['status'] ?? '')) !== 'FAILED') continue;
+                $failed++;
+                foreach ((array)($item['failureReasons'] ?? []) as $reason) {
+                    $text = mb_substr(is_array($reason) ? (string)($reason['message'] ?? json_encode($reason, JSON_UNESCAPED_UNICODE)) : (string)$reason, 0, 200);
+                    $reasons[$text] = ($reasons[$text] ?? 0) + 1;
+                }
+                if (count($samples) < 5) $samples[] = (string)($item['requestItem']['barcode'] ?? $item['barcode'] ?? '');
+            }
+            if ($failed === 0) return;
+            arsort($reasons);
+            $this->logger->warning("Trendyol fiyat gönderiminde {$failed}/{$size} kalem reddedildi (batch {$batch})", 'TrendyolService',
+                ['reasons' => array_slice($reasons, 0, 5, true), 'barcodes' => $samples]);
+        } catch (\Throwable $e) {
+            // Sonuç henüz hazır değilse ya da okunamadıysa gönderim etkilenmez.
+        }
+    }
+
     public function getBatchStatus(string $batchRequestId): array
     {
         $this->loadCredentials();

@@ -34,6 +34,27 @@ final class CatalogAuditService
         @file_put_contents($file,json_encode(array_slice($log,-60),JSON_UNESCAPED_UNICODE));
         $this->timing=[];
     }
+    /**
+     * 05.12.2026: Tam tur ~20 dk sürüyordu (43.551 kayıt, iki tam Trendyol katalog okuması, XML indirmesi,
+     * 2 saatte ~10 bin görsel indirmesi) ve ardından yalnız 15 dk dinleniyordu: günde ~35 tur. Aynı 2 saatte
+     * tek bir stok isteği gönderdi. Stok kapatma zaten stok senkronunun işi; denetim artık tamamlanan turdan
+     * sonra REST saniye bekler (CATALOG_AUDIT_REST_MINUTES ile değiştirilir, 15 eski davranış). Panelden
+     * istenen denetim (request) beklemez. Başarısız tur eskisi gibi 5 dk sonra yeniden dener.
+     */
+    public const REST=10800;
+    public const RETRY_AFTER_FAILURE=300;
+    public static function restSeconds(): int
+    {
+        $minutes=function_exists('env')?env('CATALOG_AUDIT_REST_MINUTES',null):null;
+        if($minutes===null||$minutes===''||!is_numeric($minutes))return self::REST;
+        return max(0,(int)$minutes)*60;
+    }
+    /** Pure (unit tested): biten/başarısız turdan sonra yeni tur başlamalı mı? */
+    public static function nextPassDue(string $status,?int $elapsed,int $rest): bool
+    {
+        if($elapsed===null)return true;
+        return $elapsed>=($status==='failed'?self::RETRY_AFTER_FAILURE:$rest);
+    }
     public function marketplace(): int
     {
         $mp=$this->get(Marketplace::class)->findBySlug('trendyol');
@@ -74,8 +95,9 @@ final class CatalogAuditService
             $this->reconcileReceipts($mid,$deadline);
             $run=$this->repo->latest($mid);
             if(!$run||in_array($run['status'],['complete','failed'],true)){
-                $delay=($run['status']??'')==='failed'?300:900;
-                if($run&&strtotime($run['updated_at'])>time()-$delay)return ['waiting'=>true];
+                // Süre veritabanının kendi saatiyle ölçülür (updated_at NOW() ile yazılıyor).
+                $elapsed=$run?$this->repo->db->fetchOne('SELECT TIMESTAMPDIFF(SECOND,updated_at,NOW()) e FROM catalog_audit_runs WHERE store_id=? AND id=?',[$this->repo->store(),$run['id']])['e']??null:null;
+                if($run&&!self::nextPassDue((string)$run['status'],$elapsed===null?null:(int)$elapsed,self::restSeconds()))return ['waiting'=>true];
                 $run=$this->repo->create($mid);
             }
             if($run['status']==='preparing'){

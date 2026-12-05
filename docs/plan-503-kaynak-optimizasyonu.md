@@ -122,3 +122,30 @@ Planın ilk maddeleri (ertelendi, düşük kazanç):
 
 ## Sıra ve risk
 Aşama 0 tek başına üst üste binmeyi ve DEBUG yükünü keser; büyük olasılıkla 503'leri durdurur. Geri almak kolay (cron satırını eski haline döndür). Aşama 1 asıl kazancı getirir, ama stok/fiyat doğruluğuna dokunduğu için önce yerelde test edilip `canliya-al.sh` ile yüklenmeli. Canlıya yükleme mesai dışında ve büyük XML aktarımlarıyla çakışmayan bir saatte yapılmalı.
+
+## Hepsiburada otomatik gönderim (05.12.2026, mağaza 14 için açık)
+
+**Sorun:** Trendyol'a yeni ürünü katalog denetimi otomatik gönderiyor; Hepsiburada'ya yalnız elle yapılan toplu gönderim gidiyor. 05.12'de 15.723 Trendyol ilanına karşılık 12.187 Hepsiburada ilanı vardı. 1.415 ürün Hepsiburada'ya hiç gönderilmemişti, 1.977 ürün de eksik zorunlu özellik yüzünden duruyordu (en çok Biblo: Boy, En, Paket İçeriği).
+
+**Değişiklik:** `App\Services\Publish\HepsiburadaAutoPublish` + `cron/hb_auto_publish.php`. Paneldeki toplu gönderimin kullandığı `ProductPublishService::publishProducts` yolunu kullanır. Seçim:
+- Trendyol'da satışta olan ürünler.
+- Gönderilecek stoğu 0'dan büyük olanlar (Hepsiburada stok payı düşülür; XML'de stoğu yok sayılanlar hariç).
+- Hepsiburada'da satışta olmayan, sonucu beklenmeyen ve elle kapatılmamış ürünler.
+- Hata almış ürünler 72 saat geçmeden yeniden denenmez.
+- Hiç denenmemiş ürünler önce gönderilir.
+
+Mağaza başına 3 saatte bir, en fazla 100 ürün gönderilir (50'lik iki parti), yani günde en fazla 800 ürün.
+
+**Ayarlar (.env):**
+- `HB_AUTO_PUBLISH_STORES`: boşsa kapalı; örneğin `14`.
+- `HB_AUTO_PUBLISH_MINUTES`: varsayılan 180.
+- `HB_AUTO_PUBLISH_LIMIT`: varsayılan 100, en fazla 500.
+- `HB_AUTO_PUBLISH_RETRY_HOURS`: varsayılan 72.
+
+`--dry --store=14` hiçbir şey göndermeden yalnız sayar.
+
+**Açmak için:** dosyaları yükle, `.env`'e `HB_AUTO_PUBLISH_STORES=14` ekle, crontab'a `*/15 * * * * php cron/hb_auto_publish.php >> storage/logs/hb-auto-publish.log 2>&1` satırını ekle. **Geri almak için:** `.env` satırını sil; iş kendiliğinden durur.
+
+**Test:** 4 birim testi yazıldı. Seçim sorgusu yerel MariaDB'de 10 örnek ürünle denendi; yalnız beklenen 2 ürün seçildi ve sıralama doğru çıktı.
+
+**Canlı durum:** 05.12.2026 22:47'de yüklendi (yedek `canli-yedek-20261205-224654`), 23:26'da mağaza 14 için açıldı (`.env` yedeği `.env.yedek-20261205-hbauto`; cron `*/15` ve `flock`). Açmadan önceki sayım: 3.331 aday; bunların 1.396'sı hiç denenmemiş, 1.935'i eski hatalı. İlk tur 23:30'da çalıştı: 100 adaydan 38'i gönderildi, 62'si eksik özellik yüzünden durdu (çoğu Kupalar "Parça Sayısı"). Gönderilenlerin Hepsiburada onayı henüz görülmedi.

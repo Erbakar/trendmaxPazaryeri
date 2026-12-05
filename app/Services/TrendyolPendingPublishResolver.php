@@ -3,22 +3,51 @@ declare(strict_types=1);
 namespace App\Services;
 
 use App\Core\{Database,TenantContext};
-use App\Models\MarketplaceProduct;
+use App\Models\{MarketplaceProduct,StoreSetting};
 use App\Services\Marketplace\{TrendyolService,TrendyolPublishReceipt,TrendyolExistingListing};
 
 /** Repairs expired publish receipts using complete, read-only catalogue snapshots. */
 final class TrendyolPendingPublishResolver
 {
-    public function __construct(private readonly Database $db, private readonly TenantContext $tenant,
-        private readonly MarketplaceProduct $listings, private readonly TrendyolService $trendyol) {}
+    /**
+     * 05.12.2026: Mağaza 14'te 45 ürün kalıcı "kimlik çakışması"nda kaldı. Bu ürünler yüzünden
+     * cron her 5 dakikada onaylı + onaysız bütün kataloğu okudu (sayfa başına 100 ürün, ~290 sn);
+     * 04.12'de 286 tur, toplam ~21 saat. Yalnız süresi dolmuş (4 saatten eski) sonuçlar için tam
+     * okuma artık en fazla RECHECK saniyede bir yapılır. Yeni bir gönderimin SUCCESS/FAILED sonucu
+     * ve kullanıcının seçip gönderdiği ürünler eskisi gibi hemen okur.
+     */
+    public const RECHECK = 3600;
+    /** Okuma başarısız olursa bir sonraki deneme bu kadar sonra. */
+    public const RETRY_AFTER_FAILURE = 900;
+    public const STAMP = 'trendyol_receipt_catalog_read_at';
 
-    public function resolve(int $marketplaceId, array $rows): array
+    public function __construct(private readonly Database $db, private readonly TenantContext $tenant,
+        private readonly MarketplaceProduct $listings, private readonly TrendyolService $trendyol,
+        private readonly StoreSetting $settings) {}
+
+    public static function recheckSeconds(): int
+    {
+        $minutes = function_exists('env') ? env('TRENDYOL_RECEIPT_CATALOG_MINUTES', null) : null;
+        if ($minutes === null || $minutes === '' || !is_numeric($minutes)) return self::RECHECK;
+        return max(0, (int)$minutes) * 60;
+    }
+
+    /** Tam katalog okunmalı mı? $fresh: yeni sonuç geldi; $expired: süresi dolmuş satır var. */
+    public static function catalogDue(bool $fresh, bool $expired, bool $force, int $lastReadAt, int $now, int $recheck): bool
+    {
+        if (!$fresh && !$expired) return false;
+        if ($fresh || $force || $recheck <= 0) return true;
+        return $lastReadAt <= 0 || $lastReadAt > $now || $now - $lastReadAt >= $recheck;
+    }
+
+    /** @param bool $force kullanıcının başlattığı gönderim: süresi dolmuş satırlar için de hemen okur. */
+    public function resolve(int $marketplaceId, array $rows, bool $force = false): array
     {
         $result=['checked'=>0,'approved'=>0,'rejected'=>0,'pending'=>0,'expired'=>0,'errors'=>[]];
         if (!$rows) return $result;
-        $receipts=[]; $needCatalog=false; $attempted=0;
+        $receipts=[]; $needCatalog=false; $expiredNeed=false; $attempted=0;
         foreach ($rows as $row) {
-            if (TrendyolPublishReceipt::expired($row)) { $needCatalog=true; continue; }
+            if (TrendyolPublishReceipt::expired($row)) { $expiredNeed=true; continue; }
             $batch=substr($row['sync_error'],strlen('Batch kontrol bekliyor: '));
             if (array_key_exists($batch,$receipts) || $attempted>=20) continue;
             $attempted++;
@@ -28,11 +57,21 @@ final class TrendyolPendingPublishResolver
             } catch (\Throwable $e) { $receipts[$batch]=null; $result['errors'][]='Gönderim sonucu okunamadı: '.$e->getMessage(); }
         }
         $index=null;
-        if ($needCatalog) {
-            // Failure or incomplete pagination must never turn listings into "absent".
-            $approved=$this->trendyol->readProductCatalog(true,true);
-            $unapproved=$this->trendyol->readProductCatalog(false,true);
+        $recheck=self::recheckSeconds(); $now=time();
+        if (self::catalogDue($needCatalog,$expiredNeed,$force,(int)$this->settings->getValue(self::STAMP,'0'),$now,$recheck)) {
+            $this->settings->setValue(self::STAMP,(string)$now);
+            try {
+                // Failure or incomplete pagination must never turn listings into "absent".
+                $approved=$this->trendyol->readProductCatalog(true,true);
+                $unapproved=$this->trendyol->readProductCatalog(false,true);
+            } catch (\Throwable $e) {
+                $this->settings->setValue(self::STAMP,(string)($now-max(0,$recheck-self::RETRY_AFTER_FAILURE)));
+                throw $e;
+            }
             $index=TrendyolPublishReceipt::index($approved,$unapproved);
+        } elseif ($expiredNeed) {
+            // Süresi dolmuş satırlar bu turda "bekliyor" kalır; bir sonraki tam okumada çözülür.
+            $result['catalog_deferred']=true;
         }
         $identityChecks=0;
         foreach ($rows as $row) {

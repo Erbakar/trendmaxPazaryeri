@@ -278,7 +278,7 @@ final class ProductPublishService
                     'sku'=>$listing['marketplace_sku'] ?: $product['sku']];
             }
             try {
-                $this->container->get(TrendyolPendingPublishResolver::class)->resolve($marketplaceId, $pending);
+                $this->container->get(TrendyolPendingPublishResolver::class)->resolve($marketplaceId, $pending, true);
             } catch (\Throwable $e) {
                 $allErrors[] = ['error'=>'Önceki gönderim doğrulanamadı: '.$e->getMessage()];
             }

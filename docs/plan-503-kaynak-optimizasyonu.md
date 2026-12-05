@@ -88,7 +88,29 @@ Canlıya alma: 04.12.2026 22:53'te `canliya-al.sh pazaryeri yukle` ile 8 dosya y
 Geri alma: `canliya-al.sh pazaryeri geri-al`, ya da yalnız önbelleği kapatmak için `.env`'e `TRENDYOL_CATALOG_MAX_AGE_MINUTES=0`.
 **Ölçüt:** canlıda stock_sync / price_sync süresi 200–400 sn'den (önbellekli turlarda) 30 sn altına; gönderilen/hatalı sayıları bugünküyle aynı düzeyde.
 
-### Aşama 2 — cron yükünü azalt · ~yarım gün
+### Aşama 2 — cron yükünü azalt · ÖLÇÜLDÜ, PLAN DEĞİŞTİ 05.12.2026
+
+Canlı cron günlüklerinden 04.12.2026 ölçümü:
+
+| Cron | 04.12'de | Not |
+|---|---|---|
+| `sync_publish_batches` | 286 tur, toplam **76.511 sn (~21 saat)**, medyan 292 sn | 244 turda aynı sonuç: 45 sorulan, 45 "hâlâ işleniyor", "kimlik çakışması" |
+| `catalog_audit` | 888 dakikada iş yaptı (~15 saat), 381 dakika bekledi | 43.544 ilanlık tam tur ~45 dk; bitince 15 dk dinlenip baştan başlıyor |
+| `sync_xml_profiles` | 1.440 açılış, 25'inde iş var | Boştayken anında çıkıyor |
+| `queue_enqueue` | her dakika, birkaç saniye | Boştayken anında çıkıyor |
+
+Sonuç: dakikalık açılışlar (planın ilk maddesi) ölçülebilir bir yük değil. `queue_worker` zaten CLI'da yönlendirme yapmadan, yalnız container kurup dönüyor (`public/index.php`, `PHP_SAPI === 'cli'`). Asıl yük iki uzun iş:
+
+1. **Gönderim sonucu kontrolü · CANLIYA ALINDI 05.12.2026 01:10.** Mağaza 14'te 4 saatten eski, Trendyol'da kalıcı "kimlik çakışması" olan 45 ürün yüzünden `TrendyolPendingPublishResolver` her 5 dakikada onaylı + onaysız bütün kataloğu okuyordu. Artık yalnız süresi dolmuş sonuçlar için tam okuma en fazla **saatte bir** yapılır (`TRENDYOL_RECEIPT_CATALOG_MINUTES`, varsayılan 60, `0` = eski davranış). Okuma başarısız olursa 15 dakika sonra tekrar denenir. Yeni gönderimin SUCCESS/FAILED sonucu ve kullanıcının seçip gönderdiği ürünler eskisi gibi hemen okur. Aradaki turlarda bu satırlar "bekliyor" kalır, hiçbir kayıt değişmez. Beklenen: ~21 saat/gün → ~2 saat/gün.
+   - Testler: `tests/TrendyolReceiptCatalogGateTest.php` (5 test); tüm paket 188 test geçti (33 atlandı). Geçici MariaDB'de kapalı porta karşı: ilk tur okumayı denedi, hemen sonraki tur 0,00 sn'de erteledi, kullanıcı gönderimi ve 1 saat sonraki tur yeniden okudu; `sync_error` değerleri değişmedi.
+   - Değişen dosyalar: `app/Services/TrendyolPendingPublishResolver.php`, `app/Services/ProductPublishService.php`.
+   - Canlıya alma: `canliya-al.sh pazaryeri yukle`, yedek `canli-yedek-20261205-011031`, site 200. Kontrolde `TrendyolPendingPublishResolver.php` yalnız satır sonu (CRLF) yüzünden FARKLI çıktı; beklenen değer canlı kopyaya göre düzeltildi.
+   - İlk ölçüm (`publish-batches.log`): 01:15 turu kataloğu tam okudu (174 sn, ilk okuma beklendiği gibi); 01:20 turu aynı 45 ürünü 1 sn'de "bekliyor" bıraktı. Önce her 5 dakikalık tur ~290 sn sürüyordu.
+   - Geri alma: `canliya-al.sh pazaryeri geri-al`, ya da `.env`'e `TRENDYOL_RECEIPT_CATALOG_MINUTES=0`.
+   - Ayrıca bakılmalı: 45 ürünün kimlik çakışmasının kendisi (aynı barkod hem onaylı hem onaysız listede mi?). Çözülürse bu satırlar bekleyişten çıkar.
+2. **Katalog denetimi (karar bekliyor).** Tam tur bitince 15 dakika (`CatalogAuditService::tick`, sabit 900 sn) sonra yenisi başlıyor. Bu süre uzatılırsa (ör. 3 saat) günlük çalışma ~15 saatten ~5 saate iner, ama yeni XML ürünlerinin denetlenip yayına gitmesi de o kadar gecikir. Ürün kararı.
+
+Planın ilk maddeleri (ertelendi, düşük kazanç):
 - [ ] Tek bir `cron/scheduler.php` her dakika bir kez açılsın ve hangi işin zamanı geldiyse onu çalıştırsın. Böylece dakikada 6 PHP açılışı 1'e iner.
 - [ ] `queue_worker.php` uygulamayı `public/index.php` yerine yalnız gereken container'la (CLI bootstrap) yüklesin.
 - [ ] Sık çalışmasına gerek olmayanlar seyrekleşsin: `supplier_catalog` ve `catalog_audit` 5–10 dakikada bir.

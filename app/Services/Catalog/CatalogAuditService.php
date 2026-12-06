@@ -55,6 +55,39 @@ final class CatalogAuditService
         if($elapsed===null)return true;
         return $elapsed>=($status==='failed'?self::RETRY_AFTER_FAILURE:$rest);
     }
+    /**
+     * 06.12.2026: Hosting yarım çekirdekle sınırlı (CloudLinux CPU %50). 05.12'deki 23 CPU sınırı aşımının 21'i
+     * denetim turlarının çalıştığı saatlerdeydi: bir tick 50 sn kesintisiz çalışıyor, süresinin %57'si
+     * ~15 bin tedarikçi görselini indirip çözmekle geçiyordu. Denetim artık kendi işlem CPU süresini ölçer ve
+     * CPU süresi duvar saatinin CPU_PERCENT yüzdesini aşınca bekler: indirme beklemesi CPU saymaz, yalnız
+     * çözme/karşılaştırma yavaşlar. CATALOG_AUDIT_CPU_PERCENT ile değiştirilir; 0 eski (sınırsız) davranış.
+     */
+    public const CPU_PERCENT=25;
+    public static function cpuPercent(): int
+    {
+        $value=function_exists('env')?env('CATALOG_AUDIT_CPU_PERCENT',null):null;
+        if($value===null||$value===''||!is_numeric($value))return self::CPU_PERCENT;
+        return max(0,min(100,(int)$value));
+    }
+    /** Pure (unit tested): CPU payını percent'e indirmek için kaç mikrosaniye beklenmeli. */
+    public static function pauseMicros(float $cpuSeconds,float $wallSeconds,int $percent,float $maxSeconds): int
+    {
+        if($percent<=0||$percent>=100||$cpuSeconds<=0)return 0;
+        $wait=$cpuSeconds*100/$percent-$wallSeconds;
+        return $wait<=0?0:(int)round(min($wait,max(0.0,$maxSeconds))*1e6);
+    }
+    private static function cpuSeconds(): float
+    {
+        $u=getrusage();
+        return ($u['ru_utime.tv_sec']??0)+($u['ru_utime.tv_usec']??0)/1e6+($u['ru_stime.tv_sec']??0)+($u['ru_stime.tv_usec']??0)/1e6;
+    }
+    private float $paceCpu=0.0;private float $paceWall=0.0;
+    private function paceStart(): void { $this->paceCpu=self::cpuSeconds();$this->paceWall=microtime(true); }
+    private function pace(float $deadline): void
+    {
+        $micros=self::pauseMicros(self::cpuSeconds()-$this->paceCpu,microtime(true)-$this->paceWall,self::cpuPercent(),$deadline-microtime(true));
+        if($micros>0){$t=microtime(true);usleep($micros);$this->time('cpu_pause',$t);}
+    }
     public function marketplace(): int
     {
         $mp=$this->get(Marketplace::class)->findBySlug('trendyol');
@@ -90,6 +123,7 @@ final class CatalogAuditService
         $mid=$this->marketplace();$lock='catalog_audit_'.$this->repo->store();
         if(!(int)($this->repo->db->fetchOne('SELECT GET_LOCK(?,0) ok',[$lock])['ok']??0))return ['busy'=>true];
         $run=null;$deadline=microtime(true)+max(10,$seconds);
+        $this->paceStart();
         try {
             $this->settings->setValue('catalog_audit_heartbeat',date('Y-m-d H:i:s'));
             $this->reconcileReceipts($mid,$deadline);
@@ -114,6 +148,7 @@ final class CatalogAuditService
             $cursor=(int)$run['cursor_pos'];$processed=0;$tickStarted=microtime(true);
             while($cursor<count($snapshot['entities'])&&microtime(true)<$deadline){
                 if(!$this->configuration()['enabled'])break;
+                $this->pace($deadline);if(microtime(true)>=$deadline)break;
                 if($processed%10===0){
                     $urls=[];
                     foreach(array_slice($snapshot['entities'],$cursor,10)as$next){
@@ -121,6 +156,7 @@ final class CatalogAuditService
                         array_push($urls,...array_map([CatalogAuditPolicy::class,'url'],$source['images']??[]),...($next['remote']['images']??[]));
                     }
                     $t=microtime(true);$fetched=$this->images->prefetch($urls);$this->time('prefetch_images',$t);
+                    $this->pace($deadline);
                     $this->timing['prefetch_downloads']['n']=($this->timing['prefetch_downloads']['n']??0)+$fetched;$this->timing['prefetch_downloads']['s']=($this->timing['prefetch_downloads']['s']??0)+count($urls);
                 }
                 $entity=$snapshot['entities'][$cursor];

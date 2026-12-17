@@ -29,6 +29,7 @@ final class OrphanListings
     public const RESEND_MINUTES = 60;
     public const MAX_ATTEMPTS = 5;
     private const LIMIT = 2000;
+    private const SUPERSEDED = 'Panelde yeniden ilan var; 0 gönderilmedi';
 
     /**
      * database/migrations/20261216_marketplace_orphan_listings.sql ile aynı tablo. Canlıda migration
@@ -206,21 +207,29 @@ final class OrphanListings
             );
         }
 
-        $live = "EXISTS (SELECT 1 FROM marketplace_products mp JOIN products p ON p.id = mp.product_id AND p.store_id = mp.store_id
-                          WHERE mp.store_id = o.store_id AND mp.marketplace_id = o.marketplace_id
-                            AND ((o.barcode <> '' AND (mp.marketplace_barcode = o.barcode OR p.barcode = o.barcode))
-                              OR (o.marketplace_sku <> '' AND (mp.marketplace_sku = o.marketplace_sku OR p.sku = o.marketplace_sku))
-                              OR (o.marketplace_product_id <> '' AND mp.marketplace_product_id = o.marketplace_product_id)))";
+        // Her koşul ayrı alt sorguda: kendi dizinini kullanır (mp: store+barkod, store+stok kodu,
+        // pazaryeri ürün kimliği; products: barkod, store+sku). Tek alt sorguda OR'lanınca dizin
+        // kullanılamıyor, açık kayıt başına mağazanın bütün ilanları taranıyordu.
+        $live = "(o.barcode <> '' AND EXISTS (SELECT 1 FROM marketplace_products mp
+                    WHERE mp.store_id = o.store_id AND mp.marketplace_barcode = o.barcode AND mp.marketplace_id = o.marketplace_id))
+              OR (o.barcode <> '' AND EXISTS (SELECT 1 FROM products p JOIN marketplace_products mp ON mp.product_id = p.id
+                    WHERE p.barcode = o.barcode AND p.store_id = o.store_id AND mp.marketplace_id = o.marketplace_id))
+              OR (o.marketplace_sku <> '' AND EXISTS (SELECT 1 FROM marketplace_products mp
+                    WHERE mp.store_id = o.store_id AND mp.marketplace_sku = o.marketplace_sku AND mp.marketplace_id = o.marketplace_id))
+              OR (o.marketplace_sku <> '' AND EXISTS (SELECT 1 FROM products p JOIN marketplace_products mp ON mp.product_id = p.id
+                    WHERE p.store_id = o.store_id AND p.sku = o.marketplace_sku AND mp.marketplace_id = o.marketplace_id))
+";
         if ($slug === 'trendyol') {
             $live .= " OR EXISTS (SELECT 1 FROM marketplace_stock_links l
                                    WHERE l.store_id = o.store_id AND l.marketplace_id = o.marketplace_id
                                      AND l.barcode = o.barcode COLLATE utf8mb4_bin)";
         }
         $this->db->query(
-            "UPDATE marketplace_orphan_listings o SET o.zeroed_at = NOW(), o.last_error = 'Panelde yeniden ilan var; 0 gönderilmedi'
+            "UPDATE marketplace_orphan_listings o SET o.zeroed_at = NOW(), o.last_error = ?
               WHERE o.store_id = ? AND o.marketplace_id = ? AND o.zeroed_at IS NULL AND ({$live})",
-            [$sid, $marketplaceId]
+            [self::SUPERSEDED, $sid, $marketplaceId]
         );
+        $this->supersedeByRemoteId($sid, $marketplaceId);
 
         return $this->db->fetchAll(
             "SELECT o.* FROM marketplace_orphan_listings o
@@ -230,6 +239,31 @@ final class OrphanListings
               ORDER BY o.id LIMIT " . self::LIMIT,
             [$sid, $marketplaceId, self::MAX_ATTEMPTS]
         );
+    }
+
+    /**
+     * Pazaryeri ürün kimliği (HB SKU) dizinli olmayabilir: kayıt başına değil, açık kayıtların
+     * kimlikleri tek sorguyla (en fazla bir mağaza taraması) aranır.
+     */
+    private function supersedeByRemoteId(int $sid, int $marketplaceId): void
+    {
+        $open = $this->db->fetchAll(
+            "SELECT id, marketplace_product_id FROM marketplace_orphan_listings
+              WHERE store_id = ? AND marketplace_id = ? AND zeroed_at IS NULL AND marketplace_product_id <> ''",
+            [$sid, $marketplaceId]
+        );
+        if ($open === []) return;
+        $live = [];
+        foreach (array_chunk(array_values(array_unique(array_column($open, 'marketplace_product_id'))), 500) as $chunk) {
+            foreach ($this->db->fetchAll(
+                'SELECT marketplace_product_id FROM marketplace_products WHERE store_id = ? AND marketplace_id = ? AND marketplace_product_id IN ('
+                . implode(',', array_fill(0, count($chunk), '?')) . ')',
+                array_merge([$sid, $marketplaceId], $chunk)
+            ) as $row) $live[mb_strtolower((string)$row['marketplace_product_id'])] = true;
+        }
+        $ids = [];
+        foreach ($open as $row) if (isset($live[mb_strtolower((string)$row['marketplace_product_id'])])) $ids[] = (int)$row['id'];
+        if ($ids !== []) $this->update($ids, 'zeroed_at = NOW(), last_error = ?', [self::SUPERSEDED]);
     }
 
     /** StockSyncService'in gönderim kalemi: yalnız stok 0. */

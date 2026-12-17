@@ -160,6 +160,7 @@ $router->post('/customers/{id}',             [CustomerController::class, 'update
 // ─── Ürünler ───────────────────────────────────────────
 $router->get('/products',                    [ProductController::class, 'index'],       $authMiddleware);
 $router->get('/products/catalog-audit', [\App\Controllers\CatalogAuditController::class, 'index'], $authMiddleware);
+$router->get('/products/orphan-scan-count', [\App\Controllers\OrphanScanController::class, 'count'], $authMiddleware); // GEÇİCİ, salt sayım
 $router->post('/products/catalog-audit/configure', [\App\Controllers\CatalogAuditController::class, 'configure'], $authCsrf);
 $router->post('/products/catalog-audit/approve', [\App\Controllers\CatalogAuditController::class, 'approve'], $authCsrf);
 $router->get('/products/catalog-audit/overrides', [\App\Controllers\CatalogAuditController::class, 'overrides'], $authMiddleware);

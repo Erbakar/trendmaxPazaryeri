@@ -114,8 +114,13 @@ final class OrphanListingsTest extends TestCase
             // Ürün XML'den geri geldi ve aynı HB stok koduyla yeniden ilanlandı: 0 GÖNDERİLMEZ.
             $back = $products->create(['sku' => 'GONE-HB', 'barcode' => 'NEWBARCODE', 'name' => 'Back', 'stock_qty' => 9]);
             $mps->create(['product_id' => $back, 'marketplace_id' => 2, 'is_listed' => 1, 'marketplace_sku' => 'GONE-HB']);
+            // Başka stok koduyla ama aynı HB SKU'ya eşleştirilmiş canlı ilan da sahibidir.
+            $orphans->register(2, [['barcode' => 'OTHERBAR', 'marketplace_sku' => 'OLDCODE', 'marketplace_product_id' => 'HBVLIVE', 'stock' => 3]]);
+            $matched = $products->create(['sku' => 'NEWCODE', 'barcode' => 'NEWBAR', 'name' => 'Matched', 'stock_qty' => 3]);
+            $mps->create(['product_id' => $matched, 'marketplace_id' => 2, 'is_listed' => 1, 'marketplace_sku' => 'NEWCODE', 'marketplace_product_id' => 'hbvlive']);
             $pending = $orphans->pending(2, 'hepsiburada');
             self::assertSame(['XMLGONE'], array_column($pending, 'marketplace_sku'));
+            self::assertNotNull($db->fetchOne('SELECT zeroed_at FROM marketplace_orphan_listings WHERE store_id=? AND marketplace_sku=?', [$sid, 'OLDCODE'])['zeroed_at']);
             self::assertSame(['id' => '', 'marketplace_product_id' => '', 'hbSku' => '', 'sku' => 'XMLGONE', 'barcode' => 'XMLGONE', 'quantity' => 0], OrphanListings::item($pending[0]));
             $superseded = $db->fetchOne('SELECT * FROM marketplace_orphan_listings WHERE store_id=? AND marketplace_sku=?', [$sid, 'GONE-HB']);
             self::assertNotNull($superseded['zeroed_at']);
@@ -129,7 +134,7 @@ final class OrphanListingsTest extends TestCase
             self::assertCount(1, $orphans->pending(2, 'hepsiburada'));
             $orphans->markZeroed([(int)$pending[0]['id']]);
             self::assertSame([], $orphans->pending(2, 'hepsiburada'));
-            self::assertSame(['open' => 0, 'zeroed' => 2, 'gave_up' => 0], $orphans->summary(2));
+            self::assertSame(['open' => 0, 'zeroed' => 3, 'gave_up' => 0], $orphans->summary(2));
 
             // Trendyol: stok işi sahipsiz ilana yalnız {barcode, quantity:0} gönderir (fixture başka
             // alan görürse 400 döner); kayıt makbuz kabul görünce kapanır.

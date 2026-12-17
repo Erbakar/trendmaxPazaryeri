@@ -55,6 +55,7 @@ final class StockSyncService
         private readonly \App\Core\TenantContext $tenant,
         private readonly \App\Services\TrendyolCatalogSnapshot $catalog,
         private readonly \App\Services\XmlStockLinks $stockLinks,
+        private readonly \App\Services\OrphanListings $orphans,
     ) {}
 
     /**
@@ -147,8 +148,10 @@ final class StockSyncService
 
             // Stoğu değişen ürünleri al
             $changedProducts = $this->mpProductModel->getStockChanged($marketplaceId);
+            // Panelden silinen ürünlerin pazaryerinde açık kalan ilanları: 0 gönderilir.
+            $orphanRows = $this->pendingOrphans($marketplaceId, $slug);
 
-            if (empty($changedProducts) && empty($linkedItems)) {
+            if (empty($changedProducts) && empty($linkedItems) && empty($orphanRows)) {
                 $this->syncLogModel->finish($logId, 'success', 0, 0);
                 return $result;
             }
@@ -224,6 +227,18 @@ final class StockSyncService
                 foreach ($linkedItems as $item) $byBarcode[(string)$item['barcode']] = $item;
                 $batchItems = array_values($byBarcode);
             }
+            $orphanIds = [];
+            foreach ($orphanRows as $row) {
+                $item = \App\Services\OrphanListings::item($row);
+                $mapKey = $this->batchKey($item['barcode'], $item['sku'], $item['marketplace_product_id']);
+                if (isset($batchMap[$mapKey]) || ($slug === 'trendyol' && ($item['barcode'] === '' || isset($byBarcode[$item['barcode']])))) {
+                    continue;   // Aynı ilan bu turda zaten canlı bir üründen gidiyor.
+                }
+                $batchItems[] = $item;
+                $batchMap[$mapKey] = ['orphan_id' => (int) $row['id'], 'stock' => 0, 'price' => null];
+                $orphanIds[] = (int) $row['id'];
+                if ($slug === 'trendyol') $byBarcode[$item['barcode']] = $item;
+            }
             if (empty($batchItems)) {
                 $this->syncLogModel->finish($logId, 'success', count($changedProducts), 0);
                 return $result;
@@ -241,6 +256,7 @@ final class StockSyncService
             $chunks = $slug === 'trendyol' ? [$batchItems] : array_chunk($batchItems, self::CHUNK_SIZE);
             $keyChunks = $slug === 'trendyol' ? [$keysByItem] : array_chunk($keysByItem, self::CHUNK_SIZE);
             $apiResult = ['success' => 0, 'failed' => 0, 'errors' => []];
+            $zeroedOrphans = [];
             foreach ($chunks as $index => $chunk) {
                 $chunkResult = $this->sendStock($slug, $chunk);
                 // 01.12.2026: Hepsiburada 23 parçanın 7'sini "çok sık istek" (429) diye reddetti ve
@@ -268,6 +284,10 @@ final class StockSyncService
                 }
                 $failedKeys = $this->extractFailedKeys($chunkErrors);
                 foreach (self::confirmedKeys($chunkResult, $keyChunks[$index] ?? [], $failedKeys) as $key) {
+                    if (isset($batchMap[$key]['orphan_id'])) {
+                        $zeroedOrphans[] = $batchMap[$key]['orphan_id'];
+                        continue;
+                    }
                     // Fiyat bu istekte gönderilmedi — yalnız stok damgalanır.
                     $this->mpProductModel->updateLastSent($batchMap[$key]['mp_id'], $batchMap[$key]['stock'], null);
                 }
@@ -281,8 +301,11 @@ final class StockSyncService
                 $result['batch_ids'] = $apiResult['batch_ids'] ?? [];
             }
 
+            $this->recordOrphans($orphanIds, $zeroedOrphans, $apiResult);
+
             $failedKeys = $this->extractFailedKeys($apiResult['errors'] ?? []);
             foreach ($batchMap as $key => $info) {
+                if (isset($info['orphan_id'])) continue;
                 if ($failedKeys !== [] && $this->keyIsFailed((string) $key, $failedKeys)) {
                     $this->mpProductModel->setSyncError(
                         $info['mp_id'],
@@ -308,6 +331,39 @@ final class StockSyncService
         }
 
         return $result;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    private function pendingOrphans(int $marketplaceId, string $slug): array
+    {
+        try {
+            return $this->orphans->pending($marketplaceId, $slug);
+        } catch (\PDOException $e) {
+            // Migration uygulanmadan önce stok işi durmasın.
+            if ($e->getCode() !== '42S02') throw $e;
+            return [];
+        }
+    }
+
+    /**
+     * Sahipsiz ilanların sonucu: Hepsiburada'da kabul edilen kapanır; Trendyol'da istek kuyruğa
+     * alındığı için yalnız "gönderildi" yazılır, kapanış stok makbuzu görülünce olur.
+     *
+     * @param array<int, int> $orphanIds
+     * @param array<int, int> $zeroed
+     */
+    private function recordOrphans(array $orphanIds, array $zeroed, array $apiResult): void
+    {
+        if ($orphanIds === []) return;
+        if ($zeroed !== []) $this->orphans->markZeroed($zeroed);
+        $rest = array_values(array_diff($orphanIds, $zeroed));
+        if ($rest === []) return;
+        $error = null;
+        if ((int) ($apiResult['success'] ?? 0) === 0 && empty($apiResult['pending']) && !empty($apiResult['errors'])) {
+            $first = $apiResult['errors'][0];
+            $error = is_array($first) ? (string) ($first['error'] ?? json_encode($first, JSON_UNESCAPED_UNICODE)) : (string) $first;
+        }
+        $this->orphans->markSent($rest, $error);
     }
 
     /** Trendyol dışındaki pazaryerlerine tek istekte gönderilen en fazla kalem. */

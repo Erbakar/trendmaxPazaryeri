@@ -19,6 +19,32 @@ final class Product extends BaseModel
     protected string $table = 'products';
 
     /**
+     * Silmeden önce pazaryeri ilanları kaydedilir (OrphanListings): marketplace_products satırı
+     * CASCADE ile gider, ilan ise pazaryerinde açık kalır ve stok işi ona 0 göndermelidir.
+     */
+    public function delete(int $id): bool
+    {
+        self::captureOrphanListings($this->db, $this->tenantId(), [$id]);
+        return parent::delete($id);
+    }
+
+    /**
+     * Ürün silen her yol (toplu SQL dahil) silmeden önce bunu çağırır.
+     * Tablo henüz kurulmamışsa (migration uygulanmadan önce) silme engellenmez.
+     *
+     * @param array<int, int|string> $productIds
+     */
+    public static function captureOrphanListings(\App\Core\Database $db, int $storeId, array $productIds = [], ?int $xmlProfileId = null): void
+    {
+        try {
+            \App\Services\OrphanListings::capture($db, $storeId, $productIds, $xmlProfileId);
+        } catch (\PDOException $e) {
+            if ($e->getCode() !== '42S02') throw $e;
+            error_log('marketplace_orphan_listings tablosu yok; silinen ürünün ilanı kaydedilmedi.');
+        }
+    }
+
+    /**
      * API ürün listesi sayımı.
      *
      * ApiProductController protected rawQueryOne()'ı çağırıyordu (ölümcül hata).

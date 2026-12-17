@@ -301,6 +301,8 @@ final class XmlProfileController extends BaseController
         $db = $this->container->get(\App\Core\Database::class);
         $storeId = $this->container->get(\App\Core\TenantContext::class)->currentStoreId();
 
+        // Silinen ürünlerin pazaryeri ilanları açık kalmasın: stok işi onlara 0 gönderir.
+        \App\Models\Product::captureOrphanListings($db, $storeId, [], $profileId);
         $stmt = $db->query(
             "DELETE FROM products WHERE xml_profile_id = :pid AND store_id = :sid",
             ['pid' => $profileId, 'sid' => $storeId]
